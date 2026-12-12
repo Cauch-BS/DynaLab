@@ -8,6 +8,11 @@ use rand::{Rng, SeedableRng};
 use rand_distr::StandardNormal;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+use std::sync::Mutex;
+
+/// Burn's backend RNG (`burn-flex` / `burn-cubecl`) is process-global; serialize
+/// `seed + model.init` (<1 ms) so concurrent callers remain bit-for-bit reproducible.
+static INIT_SEED_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::flow::{
     interleave_psi_phi, TorsionalFlow, TorsionalFlowConfig, TransferableTorsionalFlow,
@@ -128,11 +133,20 @@ pub fn train_mle(
     let dim = dataset[0].len();
 
     let ad_device = base_device.clone().autodiff();
-    let mut model = TorsionalFlowConfig::new(dim)
-        .with_hidden_dim(cfg.hidden_dim)
-        .with_n_layers(cfg.n_layers)
-        .with_n_bins(cfg.n_bins)
-        .init(&ad_device);
+    let mut model = {
+        let _guard = INIT_SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        base_device.seed(cfg.seed);
+        ad_device.seed(cfg.seed);
+        let m = TorsionalFlowConfig::new(dim)
+            .with_hidden_dim(cfg.hidden_dim)
+            .with_n_layers(cfg.n_layers)
+            .with_n_bins(cfg.n_bins)
+            .init(&ad_device);
+        // Materialize Burn's lazy Param::uninitialized weights while holding INIT_SEED_LOCK
+        let dummy = Tensor::<2>::zeros([1, dim], &ad_device);
+        let _ = m.forward(dummy);
+        m
+    };
     let mut optim = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
         .init();
@@ -295,13 +309,23 @@ pub fn train_tier3_mle(
 ) -> (TransferableTorsionalFlow, TrainSummary) {
     assert!(!corpus.is_empty(), "Tier 3 training corpus must not be empty");
     let ad_device = base_device.clone().autodiff();
-    let mut model = TransferableTorsionalFlowConfig::new()
-        .with_d_model(cfg.d_model)
-        .with_n_heads(cfg.n_heads)
-        .with_ff_dim(cfg.ff_dim)
-        .with_n_layers(cfg.n_layers)
-        .with_n_bins(cfg.n_bins)
-        .init(&ad_device);
+    let mut model = {
+        let _guard = INIT_SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        base_device.seed(cfg.seed);
+        ad_device.seed(cfg.seed);
+        let m = TransferableTorsionalFlowConfig::new()
+            .with_d_model(cfg.d_model)
+            .with_n_heads(cfg.n_heads)
+            .with_ff_dim(cfg.ff_dim)
+            .with_n_layers(cfg.n_layers)
+            .with_n_bins(cfg.n_bins)
+            .init(&ad_device);
+        // Materialize Burn's lazy Param::uninitialized weights while holding INIT_SEED_LOCK
+        let dummy_aa = Tensor::<2, Int>::zeros([1, 3], &ad_device);
+        let dummy_ang = Tensor::<2>::zeros([1, 2], &ad_device);
+        let _ = m.forward(dummy_aa, dummy_ang.clone(), dummy_ang);
+        m
+    };
     let mut optim = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
         .init();

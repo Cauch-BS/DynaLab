@@ -5,15 +5,12 @@
 use burn::prelude::*;
 use std::f32::consts::PI;
 
-#[cfg(feature = "wgpu")]
-use upside_bg::flow::TorsionalFlowConfig;
-use upside_bg::flow::TransferableTorsionalFlowConfig;
 use upside_bg::geometry::{
     fasta_to_aa_tokens, place_nerf, raw_rmsd, wrap_angle, BackboneTemplate, Vec3,
 };
 use upside_bg::trainer::{
-    importance_reweight, sample_tier3_flow, select_multitemp_seeds, train_mle, train_tier3_mle,
-    ProteinTorsionDataset, Tier3TrainConfig, TrainConfig,
+    importance_reweight, sample_flow, sample_tier3_flow, select_multitemp_seeds, train_mle,
+    train_tier3_mle, ProteinTorsionDataset, Tier3TrainConfig, TrainConfig,
 };
 
 fn make_synthetic_backbone(n_res: usize, phase: f32) -> Vec<Vec3> {
@@ -346,8 +343,6 @@ fn test_tier3_transferable_crqs_variable_lengths_and_training() {
     for i in 0..2 {
         assert!((lp_inv[i] - (base_lp - ldf_v[i])).abs() < 1e-4);
     }
-
-    let _fresh = TransferableTorsionalFlowConfig::new().init(&dev);
 }
 
 #[test]
@@ -369,6 +364,72 @@ fn test_clipped_reweighting_and_multitemp_resampling() {
     let seeds = select_multitemp_seeds(&energies, &log_q, &[0.65, 0.75, 0.85, 0.95], 0.01, 42);
     assert_eq!(seeds.len(), 4);
     assert!(seeds.iter().all(|&i| i != 0), "Clipped outlier index 0 should never be resampled");
+}
+
+#[test]
+fn test_deterministic_seeding_reproducibility() {
+    let dev = Device::flex();
+    let dim = 6usize;
+    let dataset: Vec<Vec<f32>> = (0..32)
+        .map(|i| {
+            (0..dim)
+                .map(|d| wrap_angle(-1.0 + 0.4 * ((i as f32) * 0.3 + (d as f32) * 0.5).sin()))
+                .collect()
+        })
+        .collect();
+
+    let cfg = TrainConfig {
+        hidden_dim: 32,
+        n_layers: 4,
+        n_bins: 6,
+        epochs: 8,
+        batch_size: 16,
+        learning_rate: 3e-3,
+        weight_decay: 1e-4,
+        train_noise_std: 0.03,
+        seed: 42,
+    };
+
+    let (m1, s1) = train_mle(&dataset, &cfg, &dev);
+    let (u1, lq1) = sample_flow(&m1, 16, 1042, &dev);
+
+    let (m2, s2) = train_mle(&dataset, &cfg, &dev);
+    let (u2, lq2) = sample_flow(&m2, 16, 1042, &dev);
+
+    assert_eq!(s1.initial_nll, s2.initial_nll, "Tier 2 initial_nll not reproducible");
+    assert_eq!(s1.final_nll, s2.final_nll, "Tier 2 final_nll not reproducible");
+    assert_eq!(u1, u2, "Tier 2 sampled torsions not reproducible for same seed");
+    assert_eq!(lq1, lq2, "Tier 2 log_q not reproducible for same seed");
+
+    // Tier 3 determinism check
+    let toks = fasta_to_aa_tokens("ACDEFGH");
+    let l = toks.len() - 1;
+    let t3_rows: Vec<Vec<f32>> = (0..16)
+        .map(|i| (0..(2 * l)).map(|d| wrap_angle(0.2 * ((i + d) as f32).sin())).collect())
+        .collect();
+    let corpus = vec![ProteinTorsionDataset::from_interleaved(toks.clone(), &t3_rows)];
+    let t3_cfg = Tier3TrainConfig {
+        d_model: 16,
+        n_heads: 4,
+        ff_dim: 32,
+        n_layers: 2,
+        n_bins: 6,
+        epochs: 6,
+        batch_size: 8,
+        learning_rate: 3e-3,
+        weight_decay: 1e-4,
+        train_noise_std: 0.03,
+        seed: 42,
+    };
+    let (tm1, ts1) = train_tier3_mle(&corpus, &t3_cfg, &dev);
+    let (tu1, tlq1) = sample_tier3_flow(&tm1, &toks, 8, 1042, &dev);
+    let (tm2, ts2) = train_tier3_mle(&corpus, &t3_cfg, &dev);
+    let (tu2, tlq2) = sample_tier3_flow(&tm2, &toks, 8, 1042, &dev);
+
+    assert_eq!(ts1.initial_nll, ts2.initial_nll, "Tier 3 initial_nll not reproducible");
+    assert_eq!(ts1.final_nll, ts2.final_nll, "Tier 3 final_nll not reproducible");
+    assert_eq!(tu1, tu2, "Tier 3 samples not reproducible for same seed");
+    assert_eq!(tlq1, tlq2, "Tier 3 log_q not reproducible for same seed");
 }
 
 #[cfg(feature = "wgpu")]
@@ -450,6 +511,4 @@ fn test_wgpu_gpu_vs_flex_cpu_parity_and_invertibility() {
     let ld_err = (ld_gpu + ld_inv).abs().max().into_data().try_to_vec::<f32>().unwrap()[0];
     assert!(max_err < 1e-4, "WGPU CRQS torus invertibility error: {max_err}");
     assert!(ld_err < 1e-4, "WGPU CRQS log_det consistency error: {ld_err}");
-
-    let _fresh = TorsionalFlowConfig::new(dim).init(&gpu_dev);
 }

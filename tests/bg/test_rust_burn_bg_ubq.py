@@ -113,8 +113,8 @@ def _js_and_pmf_error(
         q /= q.sum()
         m = 0.5 * (p + q)
         js = 0.5 * np.sum(p * np.log(p / m)) + 0.5 * np.sum(q * np.log(q / m))
-        # PMF error on populated reference bins
-        mask = p_hist > 0
+        # PMF error on populated reference bins (p >= 1e-3 avoids single-count 1e-6 tail blowups)
+        mask = p >= 1e-3
         pmf_err = np.mean((-np.log(q[mask]) - (-np.log(p[mask]))) ** 2)
         js_list.append(float(js))
         pmf_list.append(float(pmf_err))
@@ -130,7 +130,14 @@ def test_tier2_biased_to_unbiased_reweighting_improves_js_and_pmf(
 
     fasta_path = tmp_path / "agda.fasta"
     fasta_path.write_text(">agda\nAGDA\n", encoding="ascii")
-    pep_up = build_config_from_fasta(fasta_path, tmp_path / "agda.up")
+    # Build deterministic extended initial structure so upside_config.py does not randomize coords
+    import upside_config as uc
+
+    init_npy = tmp_path / "agda_init.npy"
+    np.random.seed(42)
+    init_pos = uc.random_initial_config(4).astype(np.float32)
+    np.save(init_npy, init_pos)
+    pep_up = build_config_from_fasta(fasta_path, tmp_path / "agda.up", initial_npy=init_npy)
 
     # 1) Converged equilibrium reference at target T = 0.60 via 4-replica T-REMD (~0.5s native Upside)
     ref_ups = []
