@@ -446,3 +446,41 @@ def test_replica_trajectory_download_is_owner_only(tmp_path: Path) -> None:
     res = client.get(pub, headers={"Authorization": f"Bearer {key_for(owner)}"})
     assert res.status_code == 200 and res.content == payloads[1]
     assert client.get(pub, headers={"Authorization": f"Bearer {key_for(other)}"}).status_code == 404
+
+
+def test_compile_up_all_replicas_carries_per_replica_seeds(tmp_path: Path) -> None:
+    """?replicas=all returns every replica's .up in one response (browser T-REMD from BG seeds)."""
+    import io
+
+    import numpy as np
+    import tables as tb
+
+    client, _, _ = _make_test_env(tmp_path)
+    base = {
+        "name": "remd_seeded",
+        "fasta": "GSWTEHKSPDGRTYYYNTETKQSTWEKP",
+        "duration": 100.0,
+        "frame_interval": 10.0,
+        "temperatures": [0.85, 0.95],
+        "replica_interval": 10.0,
+        "seed": 5,
+    }
+    one = client.post("/v1/tools/compile-up", json=base)
+    assert one.status_code == 200 and "X-Replica-Sizes" not in one.headers
+
+    def pos(raw: bytes) -> np.ndarray:
+        p = tmp_path / f"r{abs(hash(raw)) % 10**8}.up"
+        p.write_bytes(raw)
+        with tb.open_file(str(p)) as h5:
+            return np.asarray(h5.root.input.pos[:, :, 0])
+
+    start = pos(one.content)  # (n_atom, 3)
+    seeds = [start.tolist(), (start + 0.5).tolist()]
+    res = client.post("/v1/tools/compile-up?replicas=all", json=base | {"initial_structures": seeds})
+    assert res.status_code == 200, res.text
+    sizes = [int(x) for x in res.headers["X-Replica-Sizes"].split(",")]
+    assert len(sizes) == 2 and sum(sizes) == len(res.content)
+    r0, r1 = res.content[: sizes[0]], res.content[sizes[0] :]
+    np.testing.assert_allclose(pos(r0), np.asarray(seeds[0], dtype=np.float32), atol=1e-5)
+    np.testing.assert_allclose(pos(r1), np.asarray(seeds[1], dtype=np.float32), atol=1e-5)
+    assert client.post("/v1/tools/compile-up?replicas=some", json=base).status_code == 422

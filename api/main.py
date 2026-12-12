@@ -171,7 +171,7 @@ def create_app(
         return Response(content=ubq_path.read_text(encoding="utf-8"), media_type="chemical/x-pdb")
 
     @app.post("/v1/tools/compile-up")
-    def compile_up_for_wasm(spec: JobSpec) -> Response:
+    def compile_up_for_wasm(spec: JobSpec, replicas: Optional[str] = Query(None, pattern="^all$")) -> Response:
         """Compile a validated JobSpec into a self-contained .up HDF5 binary for browser WASM."""
         from worker.runner import _prepare_configs
 
@@ -184,6 +184,19 @@ def create_app(
 
         with tempfile.TemporaryDirectory() as td:
             rep_paths = _prepare_configs(spec, Path(td))
+            if replicas == "all":
+                # One compile for every replica (they differ only when per-replica seeds are given):
+                # the files are concatenated in replica order and framed by X-Replica-Sizes.
+                parts = [p.read_bytes() for p in rep_paths]
+                return Response(
+                    content=b"".join(parts),
+                    media_type="application/octet-stream",
+                    headers={
+                        "X-Replica-Sizes": ",".join(str(len(b)) for b in parts),
+                        "X-Job-Hash": compute_job_hash(spec),
+                        "Access-Control-Expose-Headers": "X-Replica-Sizes, X-Job-Hash",
+                    },
+                )
             up_bytes = rep_paths[0].read_bytes()
         return Response(
             content=up_bytes,
