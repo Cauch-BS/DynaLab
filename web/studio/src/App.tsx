@@ -5,6 +5,8 @@ import { RunView } from "./views/RunView";
 import { RunsView } from "./views/RunsView";
 import { AtlasView } from "./views/AtlasView";
 import { BillingView } from "./views/BillingView";
+import { LoginView } from "./views/LoginView";
+import { ApiView } from "./views/ApiView";
 import { RateLimitNotice } from "./components/ui";
 import { ApiError, errorText, getJson, request, triggerDownload } from "./lib/api";
 import { DEFAULT_DRAFT, buildJobSpec, draftFromSpec } from "./lib/spec";
@@ -16,10 +18,14 @@ export type Route =
   | { page: "runs" }
   | { page: "run"; id: string }
   | { page: "atlas" }
-  | { page: "billing" };
+  | { page: "api" }
+  | { page: "login" }
+  | { page: "billing"; checkout?: "success" | "cancel" };
 
 function parseHash(hash: string): Route {
-  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  const [path, query = ""] = hash.replace(/^#\/?/, "").split("?");
+  const params = new URLSearchParams(query);
+  const parts = path.split("/").filter(Boolean);
   switch (parts[0]) {
     case "runs":
       return { page: "runs" };
@@ -27,19 +33,98 @@ function parseHash(hash: string): Route {
       return parts[1] ? { page: "run", id: decodeURIComponent(parts[1]) } : { page: "runs" };
     case "atlas":
       return { page: "atlas" };
-    case "billing":
-      return { page: "billing" };
+    case "billing": {
+      const c = params.get("checkout");
+      return { page: "billing", checkout: c === "success" || c === "cancel" ? c : undefined };
+    }
+    case "api":
+      return { page: "api" };
+    case "login":
+      return { page: "login" };
     default:
       return { page: "new" };
   }
 }
 
 export function href(r: Route): string {
-  return r.page === "run" ? `#/run/${encodeURIComponent(r.id)}` : `#/${r.page}`;
+  if (r.page === "run") return `#/run/${encodeURIComponent(r.id)}`;
+  if (r.page === "billing" && r.checkout) return `#/billing?checkout=${r.checkout}`;
+  return `#/${r.page}`;
 }
 
-const LS_USER = "dynalab.userId";
+const LS_USER = "dynalab.userId"; // legacy (round 1): anonymous user id
+const LS_SESSION = "dynalab.session";
+const LS_ACCOUNTS = "dynalab.accounts"; // email -> user id created in this browser
 const LS_SPECS = "dynalab.jobSpecs";
+
+export interface Session {
+  userId: string;
+  email: string | null; // null = guest
+}
+
+function loadSession(): Session | null {
+  try {
+    const s = JSON.parse(localStorage.getItem(LS_SESSION) || "null");
+    if (s && typeof s.userId === "string") return { userId: s.userId, email: s.email ?? null };
+  } catch {
+    /* fall through */
+  }
+  const legacy = localStorage.getItem(LS_USER);
+  return legacy ? { userId: legacy, email: null } : null;
+}
+
+function saveSession(s: Session | null) {
+  try {
+    if (s) localStorage.setItem(LS_SESSION, JSON.stringify(s));
+    else localStorage.removeItem(LS_SESSION);
+    localStorage.removeItem(LS_USER);
+  } catch {
+    /* storage unavailable: session lasts for this page only */
+  }
+}
+
+function loadAccounts(): Record<string, string> {
+  try {
+    return JSON.parse(localStorage.getItem(LS_ACCOUNTS) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function rememberAccount(email: string, userId: string) {
+  const m = loadAccounts();
+  m[email] = userId;
+  try {
+    localStorage.setItem(LS_ACCOUNTS, JSON.stringify(m));
+  } catch {
+    /* ignore */
+  }
+}
+
+function forgetAccount(email: string) {
+  const m = loadAccounts();
+  delete m[email];
+  try {
+    localStorage.setItem(LS_ACCOUNTS, JSON.stringify(m));
+  } catch {
+    /* ignore */
+  }
+}
+
+export interface Purchase {
+  at: number;
+  label: string;
+  credits: number;
+  priceUsd: number;
+  balanceAfter: number | null;
+}
+
+interface UserResp {
+  id: string;
+  email: string;
+  tier: string;
+  credit_balance_vcpu_min: number;
+}
 
 function loadSpecs(): Record<string, JobSpec> {
   try {
@@ -62,6 +147,13 @@ function saveSpecs(specs: Record<string, JobSpec>) {
 
 export interface AppApi {
   userId: string | null;
+  session: Session | null;
+  tier: string | null;
+  signIn: (email: string | null) => Promise<void>;
+  signOut: () => void;
+  purchases: Purchase[];
+  addPurchase: (p: Purchase) => void;
+  setCredits: (n: number) => void;
   credits: number | null;
   apiHealthy: boolean | null;
   isolated: boolean;
@@ -90,6 +182,10 @@ export default function App() {
   const [userId, setUserId] = useState<string | null>(null);
   const [credits, setCredits] = useState<number | null>(null);
   const [apiHealthy, setApiHealthy] = useState<boolean | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [tier, setTier] = useState<string | null>(null);
+  const [authState, setAuthState] = useState<"checking" | "anon" | "ready">("checking");
+  const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [draft, setDraft] = useState<Draft>(DEFAULT_DRAFT);
   const [localRuns, setLocalRuns] = useState<Record<string, LocalRun>>({});
   const [jobs, setJobs] = useState<Record<string, JobResponse>>({});
@@ -112,10 +208,20 @@ export default function App() {
     window.scrollTo({ top: 0 });
   }, []);
 
-  // ---- user bootstrap (reuse a stored dev user if the server still knows it) ----
+  // ---- session bootstrap: resume a stored session, otherwise show #/login ----
   const [sessionError, setSessionError] = useState<{ text: string; retryAfter?: number | null } | null>(null);
   const [bootTick, setBootTick] = useState(0);
   const bootedFor = useRef(-1);
+  const adopt = useCallback((u: UserResp, email: string | null) => {
+    const s: Session = { userId: u.id, email };
+    setUserId(u.id);
+    setCredits(u.credit_balance_vcpu_min);
+    setTier(u.tier);
+    setSession(s);
+    saveSession(s);
+    setAuthState("ready");
+    setSessionError(null);
+  }, []);
   useEffect(() => {
     // Run once per attempt (StrictMode re-runs effects in dev; signups are rate limited server-side).
     if (bootedFor.current === bootTick) return;
@@ -125,40 +231,89 @@ export default function App() {
         await request("/health");
       } catch {
         setApiHealthy(false);
+        // Offline API: keep a stored session (the app shows "API offline"); otherwise show sign-in.
+        const stored = loadSession();
+        if (stored) {
+          setUserId(stored.userId);
+          setSession(stored);
+        }
+        setAuthState((a) => (a === "checking" ? (stored ? "ready" : "anon") : a));
         return;
       }
       setApiHealthy(true);
       setSessionError(null);
+      const stored = loadSession();
+      if (!stored) {
+        setAuthState("anon");
+        return;
+      }
       try {
-        const stored = localStorage.getItem(LS_USER);
-        if (stored) {
-          try {
-            const u = await getJson<{ id: string; credit_balance_vcpu_min: number }>(`/v1/users/${stored}/credits`);
-            setUserId(u.id);
-            setCredits(u.credit_balance_vcpu_min);
-            return;
-          } catch (err) {
-            if (err instanceof ApiError && err.rateLimited) throw err;
-            localStorage.removeItem(LS_USER);
-          }
-        }
-        const u = await getJson<{ id: string; credit_balance_vcpu_min: number }>("/v1/users", {
-          json: {
-            email: `studio_${Math.floor(Math.random() * 1e9)}@dynalab.io`,
-            tier: "pro",
-            initial_credits_vcpu_min: 500,
-          },
-        });
-          setUserId(u.id);
-        setCredits(u.credit_balance_vcpu_min);
-        localStorage.setItem(LS_USER, u.id);
+        const u = await getJson<UserResp>(`/v1/users/${encodeURIComponent(stored.userId)}/credits`);
+        adopt(u, stored.email);
       } catch (err) {
-          if (err instanceof ApiError && err.rateLimited)
-          setSessionError({ text: "creating a Studio session", retryAfter: err.retryAfter });
-        else setSessionError({ text: `Could not start a Studio session: ${errorText(err)}` });
+        if (err instanceof ApiError && err.status === 404) {
+          // The server no longer knows this user (e.g. a reset test database).
+          saveSession(null);
+          if (stored.email) forgetAccount(stored.email);
+          setAuthState("anon");
+        } else if (err instanceof ApiError && err.rateLimited) {
+          // Keep the stored session; balance refreshes later.
+          setUserId(stored.userId);
+          setSession(stored);
+          setAuthState("ready");
+          setSessionError({ text: "loading your account", retryAfter: err.retryAfter });
+        } else {
+          setAuthState("anon");
+          setSessionError({ text: `Could not load your session: ${errorText(err)}` });
+        }
       }
     })();
-  }, [bootTick]);
+  }, [bootTick, adopt]);
+
+  /** Sign in with an email (resume or create) or as a guest (email null). Throws ApiError on 409/429. */
+  const signIn = useCallback(
+    async (email: string | null) => {
+      if (email) {
+        const known = loadAccounts()[email];
+        if (known) {
+          try {
+            const u = await getJson<UserResp>(`/v1/users/${encodeURIComponent(known)}/credits`);
+            adopt(u, email);
+            return;
+          } catch (err) {
+            if (!(err instanceof ApiError && err.status === 404)) throw err;
+            forgetAccount(email);
+          }
+        }
+      }
+      const u = await getJson<UserResp>("/v1/users", {
+        json: {
+          email: email ?? `studio_${Math.floor(Math.random() * 1e9)}@dynalab.io`,
+          // Tier and starting credits are the server's call (free tier, signup grant).
+        },
+      });
+      if (email) rememberAccount(email, u.id);
+      adopt(u, email);
+    },
+    [adopt]
+  );
+
+  const signOut = useCallback(() => {
+    Object.values(workers.current).forEach((w) => w.terminate());
+    workers.current = {};
+    saveSession(null);
+    setSession(null);
+    setUserId(null);
+    setCredits(null);
+    setTier(null);
+    setJobs({});
+    setLocalRuns({});
+    setPurchases([]);
+    setAuthState("anon");
+    window.location.hash = "#/login";
+  }, []);
+
+  const addPurchase = useCallback((p: Purchase) => setPurchases((prev) => [p, ...prev]), []);
   useEffect(() => () => Object.values(workers.current).forEach((w) => w.terminate()), []);
 
   const refreshCredits = useCallback(async () => {
@@ -458,6 +613,13 @@ export default function App() {
 
   const app: AppApi = {
     userId,
+    session,
+    tier,
+    signIn,
+    signOut,
+    purchases,
+    addPurchase,
+    setCredits,
     credits,
     apiHealthy,
     isolated,
@@ -488,9 +650,22 @@ export default function App() {
       return { project, id: route.id };
     }
     if (route.page === "new") return { project: draft.name || "Untitled", id: "new run" };
-    const names = { runs: "Runs", atlas: "Atlas", billing: "Billing" } as const;
+    const names = { runs: "Runs", atlas: "Atlas", billing: "Billing", api: "API", login: "Sign in" } as const;
     return { project: names[route.page], id: null };
   }, [route, localRuns, jobSpecs, jobs, draft.name]);
+
+  const showApp = authState === "ready" && route.page !== "login";
+
+  // No session: send the visitor to #/login and come back to where they were going afterwards.
+  const returnTo = useRef<Route | null>(null);
+  useEffect(() => {
+    if (authState === "anon" && route.page !== "login") {
+      returnTo.current = route;
+      window.location.replace("#/login");
+    } else if (authState === "ready" && parseHash(window.location.hash).page === "login") {
+      window.location.replace("#/new");
+    }
+  }, [authState, route]);
 
   // Preserve the composer's spec builder for views that need the current spec.
   const currentSpec = useMemo(() => buildJobSpec(draft), [draft]);
@@ -500,8 +675,8 @@ export default function App() {
       <a className="skip" href="#main">
         Skip to content
       </a>
-      <Header app={app} route={route} crumb={crumb} />
-      <main id="main" className="main">
+      <Header app={app} route={route} crumb={crumb} authed={showApp} />
+      <main id="main" className={`main ${showApp ? "" : "main-login"}`}>
         {sessionError && (
           <div className="session-error">
             {sessionError.retryAfter !== undefined ? (
@@ -516,11 +691,28 @@ export default function App() {
             </button>
           </div>
         )}
-        {route.page === "new" && <NewRunView app={app} spec={currentSpec} />}
-        {route.page === "run" && <RunView key={route.id} app={app} id={route.id} />}
-        {route.page === "runs" && <RunsView app={app} />}
-        {route.page === "atlas" && <AtlasView app={app} />}
-        {route.page === "billing" && <BillingView app={app} />}
+        {authState === "checking" && (
+          <div className="muted" role="status">
+            Connecting…
+          </div>
+        )}
+        {authState !== "checking" && !showApp && (
+          <LoginView
+            app={app}
+            apiOffline={apiHealthy === false}
+            onDone={() => {
+              const to = returnTo.current;
+              returnTo.current = null;
+              navigate(to && to.page !== "login" ? to : { page: "new" });
+            }}
+          />
+        )}
+        {showApp && route.page === "new" && <NewRunView app={app} spec={currentSpec} />}
+        {showApp && route.page === "run" && <RunView key={route.id} app={app} id={route.id} />}
+        {showApp && route.page === "runs" && <RunsView app={app} />}
+        {showApp && route.page === "atlas" && <AtlasView app={app} />}
+        {showApp && route.page === "api" && <ApiView app={app} />}
+        {showApp && route.page === "billing" && <BillingView key={route.checkout ?? "plain"} app={app} checkout={route.checkout} />}
       </main>
     </div>
   );

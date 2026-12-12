@@ -127,6 +127,8 @@ export interface BGCapabilities {
   libupside: boolean;
   backends: string[];
   max_samples: number;
+  /** What backend "auto" resolves to here: "flex" (CPU) or "wgpu" (GPU first, CPU fallback). */
+  auto_backend?: string;
 }
 
 export interface BGMetrics {
@@ -167,4 +169,39 @@ export interface BGRun {
   energy_histogram: { edges: number[]; raw: number[]; reweighted: number[] } | null;
   error_message: string | null;
   seeded_job_id: string | null;
+}
+
+// ---- API keys & billing ----
+export interface ApiKeyRow {
+  id: string;
+  name: string;
+  prefix: string;
+  scopes: string[];
+  created_at?: string | null;
+  last_used_at?: string | null;
+  revoked?: boolean;
+  revoked_at?: string | null;
+  api_key?: string; // plaintext, only in the create response
+}
+
+export interface CreditPack {
+  id: string;
+  label: string;
+  credits_vcpu_min: number;
+  price_usd: number;
+}
+
+export interface BillingConfig {
+  mode: "stripe_test" | "demo" | "disabled";
+  packs: CreditPack[];
+  demo_max_purchases?: number;
+}
+
+export interface UserLedgerRow {
+  created_at: string;
+  entry_type: string;
+  delta_vcpu_min: number;
+  balance_after: number;
+  job_id?: string | null;
+  note: string;
 }

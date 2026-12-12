@@ -146,9 +146,9 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
     setRateLimit(null);
     if (!userId) return setError("Control plane unavailable: no user session.");
     if (!hasStructure) return setError("Load a structure first: the generator is built for this sequence.");
-    if (tier === "tier2" && !sourceJob) return setError("Tier 2 needs a completed source run to train on.");
+    if (tier === "tier2" && !sourceJob) return setError("Pick a finished run of this protein to train on.");
     if (tier === "tier3" && trainJobs.length === 0)
-      return setError("Tier 3 needs at least one completed training run (up to 8).");
+      return setError("Pick at least one finished run (up to 8) to transfer from.");
     setBusy("start");
     try {
       const body: Record<string, unknown> = {
@@ -252,25 +252,25 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
           <span className="m muted small">max {caps.max_samples.toLocaleString("en-US")} samples</span>
         </div>
         <fieldset className="radio-set">
-          <legend className="ink2">Generator</legend>
+          <legend className="ink2">Train the generator</legend>
           <label className="check">
             <input type="radio" name="bg-tier" checked={tier === "tier2"} onChange={() => setTier("tier2")} data-testid="bg-tier-tier2" />
             <span>
-              Tier 2 · train on a completed run
-              <span className="muted small block">Flow fitted to that run’s torsions, then reweighted.</span>
+              Train on this run
+              <span className="muted small block">Learns from a finished simulation of this same protein.</span>
             </span>
           </label>
           <label className="check">
             <input type="radio" name="bg-tier" checked={tier === "tier3"} onChange={() => setTier("tier3")} data-testid="bg-tier-tier3" />
             <span>
-              Tier 3 · transferable
-              <span className="muted small block">Trained on a corpus of other completed runs, applied zero-shot to this sequence.</span>
+              Transfer from other runs
+              <span className="muted small block">Learns from finished runs of other proteins and applies that to this sequence.</span>
             </span>
           </label>
         </fieldset>
         {tier === "tier2" && (
           <label className="field">
-            <span>Source run</span>
+            <span>Finished run of this protein</span>
             <select value={sourceJob} onChange={(e) => setSourceJob(e.target.value)} data-testid="bg-source-job">
               {completedJobs.length === 0 && <option value="">No completed runs yet</option>}
               {completedJobs.map((j) => (
@@ -283,7 +283,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
         )}
         {tier === "tier3" && (
           <fieldset className="radio-set" data-testid="bg-train-jobs">
-            <legend className="ink2">Training runs · {trainJobs.length} of 8</legend>
+            <legend className="ink2">Runs to learn from · {trainJobs.length} of 8</legend>
             {completedJobs.length === 0 && <span className="muted small">No completed runs yet.</span>}
             {completedJobs.slice(0, 20).map((j) => (
               <label key={j.id} className="check">
@@ -330,22 +330,25 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
               data-testid="bg-samples"
             />
           </label>
-          <label className="field">
-            <span>Epochs</span>
-            <input type="number" className="m" min={1} placeholder="server default" value={epochs} onChange={(e) => setEpochs(e.target.value)} />
-          </label>
-          <label className="field">
-            <span>Backend</span>
-            <select value={backend} onChange={(e) => setBackend(e.target.value)}>
-              <option value="auto">auto</option>
-              {caps.backends.filter((b) => b !== "auto").map((b) => (
-                <option key={b} value={b}>
-                  {b}
-                </option>
-              ))}
-            </select>
-          </label>
         </div>
+        <details className="advanced" data-testid="bg-advanced">
+          <summary>Advanced</summary>
+          <div className="advanced-body">
+            <label className="field narrow">
+              <span>Epochs</span>
+              <input
+                type="number"
+                className="m"
+                min={1}
+                placeholder="server default"
+                value={epochs}
+                onChange={(e) => setEpochs(e.target.value)}
+                data-testid="bg-epochs"
+              />
+            </label>
+            <HardwarePicker caps={caps} value={backend} onChange={setBackend} />
+          </div>
+        </details>
         <button type="button" className="btn btn-primary" onClick={start} disabled={busy === "start" || !userId} data-testid="bg-start-btn">
           {busy === "start" ? "Starting…" : "Train & sample seeds"}
         </button>
@@ -368,7 +371,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
           {active.error_message && <div className="notice notice-warn">{active.error_message}</div>}
           {m && (
             <dl className="dl" data-testid="bg-metrics">
-              <Row k="Backend" v={active.backend ?? "—"} mono />
+              <Row k="Ran on" v={hardwareName(active.backend)} />
               <Row k="Residues · torsions" v={`${m.n_res} · ${m.torsion_dim}`} mono />
               <Row k="NLL" v={`${fmt.n(m.initial_nll)} → ${fmt.n(m.final_nll)} (best val ${fmt.n(m.best_val_nll)})`} mono />
               <Row
@@ -460,7 +463,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
                   <span className="m">{r.id}</span>
                 </button>
                 <span className="muted small">
-                  {r.tier === "tier2" ? "Tier 2" : "Tier 3"} · {r.status} · {fmt.iso(r.created_at)}
+                  {r.tier === "tier2" ? "Trained on this run" : "Transferred"} · {r.status} · {fmt.iso(r.created_at)}
                 </span>
               </li>
             ))}
@@ -530,5 +533,52 @@ const EnergyHistogram: React.FC<{ h: { edges: number[]; raw: number[]; reweighte
         <span>{fmt.n(h.edges[n], 1)}</span>
       </div>
     </figure>
+  );
+};
+
+const HW_NAME: Record<string, string> = { flex: "CPU (flex)", wgpu: "GPU (wgpu)" };
+function hardwareName(b: string | null | undefined): string {
+  if (!b) return "—";
+  return HW_NAME[b] ?? b;
+}
+
+/** "Hardware" radio group: plain meaning first, the API value in small mono so it stays discoverable. */
+const HardwarePicker: React.FC<{ caps: BGCapabilities; value: string; onChange: (v: string) => void }> = ({ caps, value, onChange }) => {
+  const allowed = new Set(caps.backends);
+  const autoTo = caps.auto_backend ?? "flex";
+  const autoHint = autoTo === "wgpu" ? "GPU, falling back to CPU" : `on this server: ${autoTo === "flex" ? "CPU" : autoTo}`;
+  const opts: { v: string; label: string; tech: string; hint: string; enabled: boolean }[] = [
+    { v: "auto", label: "Automatic — server’s choice", tech: "auto", hint: autoHint, enabled: true },
+    { v: "flex", label: "CPU", tech: "flex", hint: "multithreaded CPU; fastest for proteins this size", enabled: allowed.has("flex") },
+    { v: "wgpu", label: "GPU", tech: "wgpu", hint: "graphics card via Vulkan/Metal", enabled: allowed.has("wgpu") },
+  ];
+  // GPU is always listed so the option is discoverable; it is disabled when the server does not allow it.
+  // CPU is listed only when allowed (every server so far allows it).
+  return (
+    <fieldset className="radio-set" data-testid="bg-hardware">
+      <legend className="ink2">Hardware</legend>
+      {opts
+        .filter((o) => o.enabled || o.v === "wgpu")
+        .map((o) => (
+          <label key={o.v} className={`check ${o.enabled ? "" : "is-disabled"}`}>
+            <input
+              type="radio"
+              name="bg-hardware"
+              value={o.v}
+              checked={value === o.v}
+              disabled={!o.enabled}
+              onChange={() => onChange(o.v)}
+              data-testid={`bg-hw-${o.v}`}
+            />
+            <span>
+              {o.label} <span className="m muted small">({o.tech})</span>
+              <span className="muted small block">{o.enabled ? o.hint : `${o.hint} · not enabled on this server`}</span>
+            </span>
+          </label>
+        ))}
+      <p className="muted small flush">
+        Training runs in seconds on CPU at this scale; GPU start-up costs outweigh its speed for small proteins.
+      </p>
+    </fieldset>
   );
 };

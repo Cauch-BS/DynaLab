@@ -43,6 +43,34 @@ export const Icon = {
       <path d="M4 2.5v9l7.5-4.5Z" fill="#FFFFFF" />
     </svg>
   ),
+  /** Play triangle that follows the button's text colour. */
+  PlayInline: () => (
+    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+      <path d="M3 1.8v8.4L10.2 6Z" fill="currentColor" />
+    </svg>
+  ),
+  Monitor: () => (
+    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+      <rect x="1.5" y="2.5" width="13" height="8.5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.3" />
+      <path d="M5.5 14h5M8 11v3" stroke="currentColor" strokeWidth="1.3" />
+    </svg>
+  ),
+  Cloud: () => (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        d="M4.5 12.5h7.2a2.8 2.8 0 0 0 .3-5.58A4 4 0 0 0 4.3 6.1 3.2 3.2 0 0 0 4.5 12.5Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  Chevron: () => (
+    <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+      <path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" strokeWidth="1.3" />
+    </svg>
+  ),
   Pause: () => (
     <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
       <path d="M4 2.5h2v9H4zM8 2.5h2v9H8z" fill="#FFFFFF" />

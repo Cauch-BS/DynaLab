@@ -144,43 +144,6 @@ export function toBasis(frame: Vec3[], basis: [Vec3, Vec3, Vec3]): Vec3[] {
   });
 }
 
-export interface TubePoint {
-  p: Vec3;
-  ss: SS;
-  r: number;
-}
-
-const RAD = [1.5, 1.3, 0.75];
-
-/** Catmull-Rom spline through Cα with per-segment radius by secondary structure (as in the mockup). */
-export function tube(P: Vec3[], ss: SS[], steps = 8): TubePoint[] {
-  const n = P.length;
-  const out: TubePoint[] = [];
-  if (n === 0) return out;
-  for (let i = 0; i < n - 1; i++) {
-    const p0 = P[Math.max(i - 1, 0)];
-    const p1 = P[i];
-    const p2 = P[i + 1];
-    const p3 = P[Math.min(i + 2, n - 1)];
-    for (let s = 0; s < steps; s++) {
-      const t = s / steps;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      const q = [0, 1, 2].map(
-        (a) =>
-          0.5 *
-          (2 * p1[a] +
-            (p2[a] - p0[a]) * t +
-            (2 * p0[a] - 5 * p1[a] + 4 * p2[a] - p3[a]) * t2 +
-            (3 * p1[a] - p0[a] - 3 * p2[a] + p3[a]) * t3)
-      ) as Vec3;
-      out.push({ p: q, ss: t < 0.5 ? ss[i] : ss[i + 1], r: RAD[ss[i]] * (1 - t) + RAD[ss[i + 1]] * t });
-    }
-  }
-  out.push({ p: P[n - 1], ss: ss[n - 1], r: RAD[ss[n - 1]] });
-  return out;
-}
-
 export function caDistance(frame: Vec3[], a: number, b: number): number | null {
   if (!frame[a] || !frame[b]) return null;
   return dist(frame[a], frame[b]);

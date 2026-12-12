@@ -125,3 +125,8 @@ export function triggerDownload(blob: Blob, filename: string): void {
   a.remove();
   URL.revokeObjectURL(url);
 }
+
+/** Absolute API base for copy-paste snippets, e.g. https://test.cbases.com/upsidemd/api. */
+export function absoluteApiBase(): string {
+  return new URL(apiUrl("/"), window.location.href).href.replace(/\/+$/, "");
+}

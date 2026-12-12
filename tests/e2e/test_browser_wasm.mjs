@@ -9,6 +9,9 @@
  *  5. Download .up and VMD .vtf files cleanly
  *  6. 1-click "Escalate to Cloud" dispatches a job to the FastAPI control plane
  *  7. Boltzmann seeding panel renders (capabilities -> form, or a graceful "unavailable" notice)
+ *  8. API developer page renders its key table, quickstart and rate limits (without creating a key)
+ *
+ * A fresh browser lands on the demo sign-in page (#/login); the test continues as a guest.
  *
  * Layout (Studio v2): the composer ("New run") holds the JobSpec inputs; "Run in browser" opens the
  * Run view, whose outputs (.up / .vtf downloads) live in the "Run log" drawer.
@@ -51,6 +54,14 @@ try {
   if ((await page.getByTestId("isolation-badge").count()) !== 0) {
     throw new Error("Isolation warning chip is shown although the page is crossOriginIsolated");
   }
+
+  // First visit without a stored session: demo sign-in page (email only, never a password field).
+  await page.getByTestId("login-guest-btn").waitFor({ state: "visible", timeout: 15_000 });
+  if (!/#\/login/.test(page.url())) throw new Error(`Expected redirect to #/login, got ${page.url()}`);
+  if ((await page.locator('input[type="password"]').count()) !== 0) {
+    throw new Error("Sign-in page must not contain a password field");
+  }
+  await page.getByTestId("login-guest-btn").click();
 
   // Wait for API online + initial user credits
   await page.waitForFunction(
@@ -132,6 +143,11 @@ try {
 
   // 7) Boltzmann seeding panel: available -> start button; otherwise a graceful notice (never a crash)
   await page.goto(`${APP_URL.replace(/\/$/, "")}/#/new`, { waitUntil: "networkidle" });
+  // A stored session goes straight to the app (no sign-in page on reload).
+  await page.getByTestId("seeder-bg").waitFor({ state: "visible", timeout: 15_000 });
+  if ((await page.getByTestId("login-guest-btn").count()) !== 0) {
+    throw new Error("Stored session should skip the sign-in page");
+  }
   await page.getByTestId("seeder-bg").check();
   await page.getByTestId("bg-panel").waitFor({ state: "visible", timeout: 10_000 });
   await page.waitForFunction(
@@ -143,7 +159,24 @@ try {
   );
   const bgState = (await page.getByTestId("bg-start-btn").count()) > 0 ? "available" : "unavailable";
 
-  // 8) Verify zero browser console or uncaught page errors
+  // 8) API page renders (key table, quickstart with this origin's API base, rate limits). No key is created:
+  //    key creation shares the per-IP sign-up rate limit.
+  await page.goto(`${APP_URL.replace(/\/$/, "")}/#/api`, { waitUntil: "networkidle" });
+  await page.getByTestId("api-page").waitFor({ state: "visible", timeout: 10_000 });
+  await page.getByTestId("api-keys-table").waitFor({ state: "visible", timeout: 10_000 });
+  await page.waitForFunction(
+    () => !/Loading/.test(document.querySelector('[data-testid="api-keys-table"] tbody')?.textContent || "Loading"),
+    { timeout: 10_000 }
+  );
+  const snippet = (await page.getByTestId("api-snippet").textContent()) || "";
+  if (!snippet.includes("/public/v1/me")) throw new Error(`curl quickstart missing /public/v1/me: ${snippet.slice(0, 200)}`);
+  await page.getByTestId("api-tab-python").click();
+  const pySnippet = (await page.getByTestId("api-snippet").textContent()) || "";
+  if (!pySnippet.includes("httpx")) throw new Error("Python quickstart missing httpx");
+  await page.getByTestId("api-limits-table").waitFor({ state: "visible", timeout: 5_000 });
+  const apiPage = "rendered";
+
+  // 9) Verify zero browser console or uncaught page errors
   if (consoleErrors.length > 0 || pageErrors.length > 0) {
     throw new Error(
       `Browser errors detected!\nconsoleErrors=${JSON.stringify(consoleErrors)}\npageErrors=${JSON.stringify(pageErrors)}`
@@ -159,6 +192,7 @@ try {
       downloadedVtfBytes: vtfContent.length,
       cloudReceipt: receiptText.trim(),
       bgSeeding: bgState,
+      apiPage,
       consoleErrors: 0,
       pageErrors: 0,
     })

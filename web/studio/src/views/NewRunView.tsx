@@ -2,7 +2,8 @@ import React, { useMemo, useState } from "react";
 import type { AppApi } from "../App";
 import { MolViewer } from "../components/MolViewer";
 import { BGPanel } from "../components/BGPanel";
-import { SequenceText, TempLadder } from "../components/ui";
+import { DesktopRunButton } from "../components/DesktopRun";
+import { Icon, SequenceText, TempLadder } from "../components/ui";
 import { errorText, request } from "../lib/api";
 import { cleanFasta, parsePdb } from "../lib/geometry";
 import { MODE_LABEL, REMD_LADDER, parseTemps } from "../lib/spec";
@@ -19,7 +20,6 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
   const { draft, setDraft } = app;
   const [status, setStatus] = useState<string>("");
   const [busy, setBusy] = useState<"" | "cloud" | "byoc" | "demo">("");
-  const [byocTarget, setByocTarget] = useState<ByocTarget>("podman");
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
 
   const pdb = useMemo(() => (draft.pdbContent ? parsePdb(draft.pdbContent) : null), [draft.pdbContent]);
@@ -77,7 +77,7 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
     }
   };
 
-  const runByoc = async () => {
+  const runByoc = async (byocTarget: ByocTarget) => {
     if (!requireStructure()) return;
     setBusy("byoc");
     try {
@@ -102,15 +102,18 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
         <div className="title-actions">
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn btn-primary btn-icon-label"
             data-testid="run-wasm-btn"
             onClick={() => requireStructure() && app.runWasm(spec)}
           >
+            <Icon.PlayInline />
             Run in browser · free
           </button>
-          <button type="button" className="btn" data-testid="submit-cloud-btn" disabled={busy === "cloud"} onClick={runCloud}>
+          <button type="button" className="btn btn-icon-label" data-testid="submit-cloud-btn" disabled={busy === "cloud"} onClick={runCloud}>
+            <Icon.Cloud />
             {busy === "cloud" ? "Submitting…" : "Run on Cloud"}
           </button>
+          <DesktopRunButton busy={busy === "byoc"} onExport={runByoc} />
         </div>
       </div>
 
@@ -120,11 +123,13 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
         </div>
       )}
 
-      <div className="compose-grid">
-        <section className="card" aria-label="Conditions">
+      <div className="compose-layout">
+        <aside className="card compose-panel" aria-labelledby="structure-title">
           <div className="sec">
             <div className="sec-head">
-              <span className="lbl">Structure</span>
+              <h2 id="structure-title" className="lbl">
+                Structure
+              </h2>
               <button type="button" className="btn btn-sm" data-testid="load-ubq-btn" onClick={loadDemo} disabled={busy === "demo"}>
                 Load 1UBQ demo
               </button>
@@ -148,7 +153,7 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
             <label className="field">
               <span>Or paste a sequence (FASTA)</span>
               <textarea
-                rows={2}
+                rows={4}
                 className="m"
                 placeholder="MQIFVKTLTG…"
                 value={draft.fasta}
@@ -171,7 +176,20 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
               </div>
             )}
           </div>
+        </aside>
 
+        <div className="compose-main">
+          <section className="card viewer-card" aria-label="Structure preview">
+            <MolViewer
+              frames={frames}
+              frameIdx={0}
+              subject={title}
+              emptyText={seq ? "Sequence only · structure is built on the server" : "Upload a PDB or load the 1UBQ demo"}
+              topLeft={pdb ? <span>Input structure · {pdb.ca.length} residues</span> : undefined}
+            />
+          </section>
+
+        <section className="card" aria-label="Conditions">
           <div className="sec">
             <span className="lbl">Physics</span>
             <label className="field">
@@ -336,25 +354,14 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
           </div>
         </section>
 
-        <div className="compose-side">
-          <section className="card preview" aria-label="Structure preview">
-            <MolViewer
-              frames={frames}
-              frameIdx={0}
-              subject={title}
-              emptyText={seq ? "Sequence only · structure is built on the server" : "Upload a PDB or load the 1UBQ demo"}
-              topLeft={pdb ? <span>Input structure · {pdb.ca.length} residues</span> : undefined}
-            />
-          </section>
-
           {draft.seeder === "upside_bg" ? (
             <BGPanel app={app} spec={spec} hasStructure={hasStructure} />
           ) : (
             <section className="card sec" aria-label="Boltzmann seeding">
               <span className="lbl">Boltzmann seeding</span>
               <p className="muted small flush">
-                Seed each T-REMD replica from a Boltzmann generator trained on a finished run of this protein (tier 2)
-                or on a corpus of other runs (tier 3), instead of starting every replica from the native structure.
+                Start each replica from a structure drawn by a Boltzmann generator, trained on a finished run of this
+                protein or transferred from runs of other proteins, instead of the native structure.
               </p>
               <button type="button" className="btn btn-sm" onClick={() => set("seeder", "upside_bg")} data-testid="bg-enable-btn">
                 Use Boltzmann seeding
@@ -362,23 +369,6 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
             </section>
           )}
 
-          <section className="card sec" aria-label="Other ways to run">
-            <span className="lbl">Bring your own compute</span>
-            <div className="inline-form">
-              <label className="field grow">
-                <span>Target</span>
-                <select value={byocTarget} onChange={(e) => setByocTarget(e.target.value as ByocTarget)}>
-                  <option value="podman">Podman / OCI</option>
-                  <option value="slurm">HPC SLURM</option>
-                  <option value="colab">Google Colab</option>
-                </select>
-              </label>
-              <button type="button" className="btn btn-quiet strong" data-testid="export-byoc-btn" disabled={busy === "byoc"} onClick={runByoc}>
-                Export BYOC bundle
-              </button>
-            </div>
-            <p className="muted small flush">Downloads a run script and job_spec.json; results upload back with a signed token.</p>
-          </section>
         </div>
       </div>
     </>

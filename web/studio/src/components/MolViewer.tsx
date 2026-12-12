@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { assignSS, caDistance, toBasis, tube, viewBasis, type SS, type Vec3 } from "../lib/geometry";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
+import { assignSS, caDistance, toBasis, viewBasis, type SS, type Vec3 } from "../lib/geometry";
 
 export interface PairMarker {
   a: number;
@@ -57,7 +57,6 @@ export const MolViewer: React.FC<MolViewerProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewRef = useRef<View>({ ...HOME });
   const dragRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
-  const [rep, setRep] = useState<"tube" | "spheres">("tube");
 
   // Fixed orientation & scale for the whole trajectory, from its first frame.
   const ref = useMemo(() => (frames.length > 0 && frames[0].length > 0 ? viewBasis(frames[0]) : null), [frames]);
@@ -114,10 +113,8 @@ export const MolViewer: React.FC<MolViewerProps> = ({
       return [cx + x1 * scale * k, cy - y2 * scale * k, z2, k];
     };
     const ssArr = ss;
-    const items =
-      rep === "spheres"
-        ? P.map((p, i) => ({ q: proj(p), t: ssArr[i], r: 1.9 }))
-        : tube(P, ssArr).map((s) => ({ q: proj(s.p), t: s.ss, r: s.r }));
+    // Cα spheres only (one per residue), coloured by secondary structure.
+    const items = P.map((p, i) => ({ q: proj(p), t: ssArr[i], r: 1.9 }));
     items.sort((m1, m2) => m1.q[2] - m2.q[2]);
     for (const it of items) {
       const q = it.q;
@@ -171,7 +168,7 @@ export const MolViewer: React.FC<MolViewerProps> = ({
       if (d != null) label(`${d.toFixed(1)} Å`, (A[0] + B[0]) / 2 + 8, (A[1] + B[1]) / 2 + 16);
       ctx.restore();
     }
-  }, [frames, idx, ref, ssCache, rep, marker]);
+  }, [frames, idx, ref, ssCache, marker]);
 
   useEffect(() => {
     draw();
@@ -252,15 +249,6 @@ export const MolViewer: React.FC<MolViewerProps> = ({
             </span>
           ))}
         </span>
-      </div>
-
-      <div role="group" aria-label="Representation" className="viewer-seg">
-        <button type="button" aria-pressed={rep === "tube"} onClick={() => setRep("tube")}>
-          Tube
-        </button>
-        <button type="button" aria-pressed={rep === "spheres"} onClick={() => setRep("spheres")}>
-          Spheres
-        </button>
       </div>
 
       <div className="viewer-tools">
