@@ -69,12 +69,12 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Run M1 WASM SIMD128 parity, deriv agreement, and perf gates (Tests #1-WASM, #2-WASM, #4, #10-WASM)
+      - name: Run M1 WASM SIMD128 parity, deriv agreement, perf, and pthreads T-REMD gates (Tests #1-WASM, #2-WASM, #4, #10-WASM)
         run: |
           uv run --no-project \
             --extra-index-url https://download.pytorch.org/whl/cpu \
             --with numpy --with scipy --with tables --with prody --with pytest --with torch \
-            pytest -v -s tests/wasm/test_wasm_parity.py
+            pytest -v -s tests/wasm/test_wasm_parity.py tests/wasm/test_wasm_remd_threads.py
 
   m2-worker-hashing-and-checkpointing:
     runs-on: ubuntu-latest

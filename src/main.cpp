@@ -21,6 +21,9 @@
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
+#if defined(__EMSCRIPTEN_PTHREADS__)
+#include "upside_pthreads.h"
+#endif
 
 using namespace std;
 using namespace h5;
@@ -676,6 +679,10 @@ try {
         // all exceptions.  To avoid crashing callers, we simply record the presence of an exception
         // then exit immediately after the block.
         bool error_exit_omp = false;
+#if defined(__EMSCRIPTEN_PTHREADS__)
+        // stand-in for the unnamed omp critical below (no OpenMP under Emscripten)
+        [&]{ std::lock_guard<std::mutex> critical_lock(upside_threads::unnamed_critical_mutex());
+#endif
         #pragma omp critical
         for(int ns=0; ns<n_system; ++ns) try {
             System* sys = &systems[ns];  // a pointer here makes later lambda's more natural
@@ -861,6 +868,9 @@ try {
             fprintf(stderr, "\n\nERROR: unknown error\n");
             error_exit_omp = true;
         }
+#if defined(__EMSCRIPTEN_PTHREADS__)
+        }();
+#endif
         // We have just left the critical section
         if(error_exit_omp) return 2;
         default_logger = shared_ptr<H5Logger>();  // FIXME kind of a hack for the ugly global variable
@@ -912,10 +922,24 @@ try {
         // we need to run everyone until the next synchronization event
         // a little care is needed if we are multiplexing the events
         auto tstart = chrono::high_resolution_clock::now();
+#if defined(__EMSCRIPTEN_PTHREADS__)
+        // Worker threads for the replica loop (stand-in for the OpenMP thread team); they are
+        // created on first use and joined when this scope ends.
+        upside_threads::ThreadTeam replica_team;
+        // With a single replica the spare threads go to loops inside the force evaluation instead.
+        upside_threads::ScopedSpinTeam intra_replica_team(
+                systems.size() == 1u ? upside_threads::requested_num_threads() : 1);
+#endif
         while(systems[0].round_num < n_round && received_signal==NO_SIGNAL) {
             int last_start = systems[0].round_num;
+#if defined(__EMSCRIPTEN_PTHREADS__)
+            // schedule(static,1) over replicas on the team; run() returns after all replicas finished
+            // this round, like the implicit barrier at the end of the OpenMP loop.
+            replica_team.run(int(systems.size()), [&](int ns) {
+#else
             #pragma omp parallel for schedule(static,1)
             for(int ns=0; ns<int(systems.size()); ++ns) {
+#endif
                 System& sys = systems[ns];
                 for(bool do_break=false; (!do_break) && (sys.round_num<n_round); ++sys.round_num) {
                     int nr = sys.round_num;
@@ -988,7 +1012,11 @@ try {
 
                     do_break = nr>last_start && replica_interval && !((nr+1)%replica_interval);
                 }
+#if defined(__EMSCRIPTEN_PTHREADS__)
+            });
+#else
             }
+#endif
             // Here we are running in serial again
             if(received_signal!=NO_SIGNAL) break;
             if(passed_time_lim) break;

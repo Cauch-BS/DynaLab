@@ -4,6 +4,9 @@
 #include <vector>
 #include "deriv_engine.h"
 #include "vector_math.h"
+#if defined(__EMSCRIPTEN_PTHREADS__)
+#include "upside_pthreads.h"
+#endif
 #include "h5_support.h"
 #include "timing.h"
 #include <algorithm>
@@ -469,7 +472,14 @@ struct InteractionGraph{
         if(param_deriv)
             edge_param_deriv.clear();
 
+#if defined(__EMSCRIPTEN_PTHREADS__)
+        // Each block of 4 edges writes only its own edge_value / edge_deriv entries, so blocks can be
+        // computed on any thread with bit-identical results (see upside_pthreads.h).
+        auto edge_block_range = [&](int ne_begin, int ne_end) {
+        for(int ne=ne_begin; ne<ne_end; ne+=4) {
+#else
         for(int ne=0; ne<n_edge; ne+=4) {
+#endif
             auto i1 = Int4(edge_indices1+ne);
             auto i2 = Int4(edge_indices2+ne);
 
@@ -505,6 +515,11 @@ struct InteractionGraph{
                 }
             }
         }
+#if defined(__EMSCRIPTEN_PTHREADS__)
+        };
+        if(param_deriv) edge_block_range(0, n_edge);  // push_back order matters: keep serial
+        else upside_threads::parallel_ranges(n_edge, 128, edge_block_range);
+#endif
     }
 
 

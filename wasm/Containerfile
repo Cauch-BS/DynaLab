@@ -1,7 +1,12 @@
 # Reproducible Emscripten WASM SIMD128 build for Upside (GPLv2 engine)
 # Builds static HDF5 (C + HL + zlib), test_float4_simd, and upside.mjs + upside.wasm
+#
+# upside.wasm is built with Emscripten pthreads (shared memory): replica-exchange runs execute their
+# replicas on parallel pthreads (src/main.cpp, __EMSCRIPTEN_PTHREADS__ path), mirroring the native
+# OpenMP build. Shared memory requires every object linked into upside.wasm to be compiled with
+# atomics + bulk-memory, so zlib and HDF5 are compiled with -pthread as well.
 
-FROM docker.io/emscripten/emsdk:3.1.74 AS wasm-builder
+FROM docker.io/emscripten/emsdk:3.1.74 AS wasm-deps
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
@@ -14,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /deps
 RUN curl -fsSL https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz | tar -xz && \
     cd zlib-1.3.1 && \
-    CFLAGS="-O3 -msimd128" emconfigure ./configure --static --prefix=/opt/wasm-deps && \
+    CFLAGS="-O3 -msimd128 -pthread" emconfigure ./configure --static --prefix=/opt/wasm-deps && \
     emmake make -j"$(nproc)" libz.a && \
     emmake make install
 
@@ -25,7 +30,7 @@ RUN curl -fsSL https://github.com/HDFGroup/hdf5/releases/download/hdf5_1.14.6/hd
     emcmake cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/wasm-deps \
-      -DCMAKE_C_FLAGS="-O3 -msimd128 -DFE_INVALID=0 -Wno-incompatible-function-pointer-types" \
+      -DCMAKE_C_FLAGS="-O3 -msimd128 -pthread -DFE_INVALID=0 -Wno-incompatible-function-pointer-types" \
       -DBUILD_SHARED_LIBS=OFF \
       -DBUILD_STATIC_LIBS=ON \
       -DBUILD_TESTING=OFF \
@@ -44,6 +49,8 @@ RUN curl -fsSL https://github.com/HDFGroup/hdf5/releases/download/hdf5_1.14.6/hd
     cmake --build build -j"$(nproc)" && \
     cmake --install build
 
+FROM wasm-deps AS wasm-builder
+
 # 3) Compile Upside engine + C ABI + SIMD tests to WASM SIMD128
 WORKDIR /work
 COPY src ./src
@@ -54,6 +61,28 @@ RUN mkdir -p /out && \
       -Isrc tests/cpp/test_float4_simd.cpp -o /out/test_float4_simd.js && \
     node /out/test_float4_simd.js
 
+# Engine: -pthread on every object (shared memory needs atomics + bulk-memory everywhere).
+# Under __EMSCRIPTEN_PTHREADS__ the OpenMP constructs of src/main.cpp and src/state_logger.h are
+# replaced by std::thread / std::mutex (src/upside_pthreads.h); native builds still use OpenMP.
+#
+# Link flags for threads and memory:
+#   PTHREAD_POOL_SIZE=Module.pthreadPoolSize|0
+#       Web Workers are pre-spawned at instantiation, sized by the caller (wasm/upside_runner.mjs
+#       passes `threads`). Default 0 keeps single-replica runs and the energy oracle as cheap to
+#       instantiate as before. Pre-spawning is required: upside's main() blocks in a join, and a
+#       Worker created during that call could not start until the event loop runs again.
+#   PTHREAD_POOL_SIZE_STRICT=2
+#       Never create Workers on demand: pthread_create fails (EAGAIN) when the pool is exhausted and
+#       the engine falls back to fewer threads (serial at worst) instead of deadlocking.
+#   DEFAULT_PTHREAD_STACK_SIZE=2 MiB
+#       The Emscripten default is 64 KiB. A 4-replica T-REMD (with HDF5 flushes on worker threads)
+#       ran without overflow at 128 KiB under STACK_OVERFLOW_CHECK=2; 2 MiB is 16x that.
+#   ALLOW_MEMORY_GROWTH=1, INITIAL_MEMORY=128 MiB, MAXIMUM_MEMORY=2 GiB
+#       Growth with pthreads makes JS-side heap access re-check the buffer (-Wpthreads-mem-growth).
+#       The hot loops are inside wasm, and single-replica us/step was unchanged in measurement.
+#       A shared memory reserves its maximum size up front, so the maximum stays at the 2 GiB that
+#       the non-threaded build could already grow to. 128 MiB initial covers thread stacks plus a
+#       typical multi-replica run without growth.
 RUN mkdir -p /work/build_wasm && \
     SRCS="main.cpp environment.cpp hbond.cpp rotamer.cpp placement.cpp rama_map_pot.cpp \
           coord_operator.cpp coord_basic.cpp coord_const.cpp coord_map.cpp spline.cpp \
@@ -63,13 +92,13 @@ RUN mkdir -p /work/build_wasm && \
           engine_c_library.cpp" && \
     for f in $SRCS; do \
       echo "Compiling $f..." && \
-      em++ -std=c++11 -O3 -ffast-math -msimd128 -msse4.2 -fwasm-exceptions \
+      em++ -std=c++11 -O3 -ffast-math -msimd128 -msse4.2 -fwasm-exceptions -pthread \
         -DR123_NO_SINCOS -Drestrict=__restrict__ -DNDEBUG -DPARAM_DERIV -DEIGEN_DONT_VECTORIZE \
         -Wno-unused-function -Wno-unknown-pragmas \
         -Isrc/include -I/usr/include/eigen3 -I/opt/wasm-deps/include \
         -c "src/$f" -o "/work/build_wasm/${f%.cpp}.o" || exit 1; \
     done && \
-    em++ -O3 -ffast-math -msimd128 -msse4.2 -fwasm-exceptions \
+    em++ -O3 -ffast-math -msimd128 -msse4.2 -fwasm-exceptions -pthread \
       /work/build_wasm/*.o \
       /opt/wasm-deps/lib/libhdf5_hl.a \
       /opt/wasm-deps/lib/libhdf5.a \
@@ -78,12 +107,17 @@ RUN mkdir -p /work/build_wasm && \
       -sEXPORT_ES6=1 \
       -sENVIRONMENT=web,worker,node \
       -sALLOW_MEMORY_GROWTH=1 \
-      -sINITIAL_MEMORY=67108864 \
+      -sINITIAL_MEMORY=134217728 \
+      -sMAXIMUM_MEMORY=2147483648 \
       -sSTACK_SIZE=4194304 \
+      -sDEFAULT_PTHREAD_STACK_SIZE=2097152 \
+      -sPTHREAD_POOL_SIZE='Module.pthreadPoolSize|0' \
+      -sPTHREAD_POOL_SIZE_STRICT=2 \
+      -Wno-pthreads-mem-growth \
       -sFORCE_FILESYSTEM=1 \
       -sINVOKE_RUN=0 \
       -sEXIT_RUNTIME=0 \
-      -sEXPORTED_RUNTIME_METHODS="['FS','callMain','ccall','cwrap','HEAPF32','HEAP32','UTF8ToString','stringToUTF8','lengthBytesUTF8']" \
+      -sEXPORTED_RUNTIME_METHODS="['FS','callMain','ccall','cwrap','HEAPF32','HEAP32','UTF8ToString','stringToUTF8','lengthBytesUTF8','ENV']" \
       -sEXPORTED_FUNCTIONS="['_main','_upside_main','_construct_deriv_engine','_free_deriv_engine','_evaluate_energy','_evaluate_deriv','_get_sens','_malloc','_free']" \
       -o /out/upside.mjs && \
     ls -lh /out/upside.mjs /out/upside.wasm

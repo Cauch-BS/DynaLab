@@ -6,6 +6,9 @@
 #include <initializer_list>
 #include <memory>
 #include "timing.h"
+#if defined(__EMSCRIPTEN_PTHREADS__)
+#include "upside_pthreads.h"
+#endif
 
 struct SingleLogger {
     virtual void collect_samples() = 0;
@@ -99,6 +102,9 @@ struct H5Logger {
 
     void flush() {
         // HDF5 is often built non-thread-safe, so we must serialize access with a OpenMP critical section
+#if defined(__EMSCRIPTEN_PTHREADS__)
+        std::lock_guard<std::mutex> hdf5_write_lock(upside_threads::hdf5_write_access_mutex());
+#endif
         #pragma omp critical (hdf5_write_access)
         {
             if(n_samples_buffered) {
