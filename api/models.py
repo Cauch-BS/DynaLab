@@ -136,3 +136,19 @@ class ApiKey(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CheckoutSession(Base):
+    """A credit-pack checkout: Stripe test-mode session (cs_test_…) or an in-app demo checkout (demo_cs_…)."""
+
+    __tablename__ = "checkout_sessions"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id"), nullable=False, index=True)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)  # stripe_test | demo
+    pack_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    credits_vcpu_min: Mapped[int] = mapped_column(Integer, nullable=False)
+    price_usd_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="open", nullable=False)  # open | completed
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

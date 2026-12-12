@@ -126,6 +126,8 @@ class BGCapabilities(BaseModel):
     libupside: bool
     backends: list[str]
     max_samples: int
+    # What backend="auto" resolves to on this server ("wgpu" means GPU first, falling back to "flex" = CPU).
+    auto_backend: str = "flex"
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +242,7 @@ class BGRunner:
             libupside=lib,
             backends=backends,
             max_samples=max(t.max_samples for t in BG_TIER_LIMITS.values()),
+            auto_backend=self.default_backend,
         )
 
     # -- submission ---------------------------------------------------------
@@ -247,8 +250,15 @@ class BGRunner:
         """Validate, clamp, persist a queued BGRun and schedule it. Raises BGRequestError."""
         from api.quotas import InputSanitizationError, QuotaExceededError, sanitize_and_validate_spec
 
-        if not self.capabilities().available:
+        caps = self.capabilities()
+        if not caps.available:
             raise BGRequestError("upside-bg is not available on this server", status_code=501)
+        if req.backend != "auto" and req.backend not in caps.backends:
+            hw = {"wgpu": "GPU", "flex": "CPU"}.get(req.backend, req.backend)
+            raise BGRequestError(
+                f"{hw} ({req.backend}) is not enabled on this server; use 'auto' or one of {caps.backends}",
+                status_code=422,
+            )
 
         limits = BG_TIER_LIMITS.get(user_tier, BG_TIER_LIMITS["free"])
         if req.n_samples > limits.max_samples:

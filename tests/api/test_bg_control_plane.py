@@ -187,6 +187,10 @@ def test_bg_validation_and_limits(tmp_path: Path, upside_bin: Path) -> None:
     assert post({"traj_coords": frames, "n_samples": 4096}).status_code == 403  # free cap 512
     assert post({"traj_coords": frames, "epochs": 200}).status_code == 403  # free cap 40
     assert post({"traj_coords": np.zeros((4, 9, 3)).tolist()}).status_code == 422  # wrong atom count
+    r = post({"traj_coords": frames, "backend": "wgpu"})  # flex-only server: GPU refused up front
+    assert r.status_code == 422 and "GPU (wgpu) is not enabled" in r.json()["detail"]
+    caps = client.get("/v1/bg/capabilities").json()
+    assert caps["backends"] == ["flex"] and caps["auto_backend"] == "flex"
     assert post({"tier": "tier3"}).status_code == 422  # needs corpus
 
     # Someone else's job can't be used as training data.

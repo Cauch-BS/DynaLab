@@ -20,6 +20,7 @@ from api.bg_service import BGCapabilities, BGLaunchRequest, BGRunRequest, BGRunn
 from api.public import build_public_router
 from api.ratelimit import RateLimiter, install_rate_limiting
 
+from api import checkout
 from api.billing import StripeSignatureError, process_stripe_event, verify_stripe_webhook
 from api.byoc import BYOCTarget, build_byoc_bundle, create_upload_token, verify_upload_token
 from api.db import Database
@@ -575,7 +576,41 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         with db.session(write_lock=True) as session:
-            return process_stripe_event(session, event)
+            result = process_stripe_event(session, event)
+            checkout.mark_stripe_session_completed(session, event)
+            return result
+
+    # ---- Credit packs: Stripe Checkout (test mode) or in-app demo checkout ----
+    @app.get("/v1/billing/config")
+    def billing_config() -> dict:
+        return checkout.billing_config()
+
+    @app.post("/v1/billing/checkout")
+    def billing_checkout(
+        req: checkout.CheckoutRequest, request: Request, x_user_id: Optional[str] = Header(default=None)
+    ) -> dict:
+        uid = _require_user_header(x_user_id)
+        base = checkout.site_base_url(
+            request.headers.get("x-forwarded-proto", request.url.scheme),
+            request.headers.get("host", request.url.netloc),
+            request.scope.get("root_path", ""),
+        )
+        with db.session(write_lock=True) as session:
+            return checkout.create_checkout(session, uid, req.pack_id, base)
+
+    @app.post("/v1/billing/demo/complete")
+    def billing_demo_complete(req: checkout.DemoCompleteRequest, x_user_id: Optional[str] = Header(default=None)) -> dict:
+        with db.session(write_lock=True) as session:
+            return checkout.complete_demo_checkout(session, _require_user_header(x_user_id), req.checkout_id)
+
+    @app.get("/v1/users/{user_id}/ledger")
+    def user_ledger(
+        user_id: str, limit: int = Query(default=50, ge=1, le=200), x_user_id: Optional[str] = Header(default=None)
+    ) -> list[dict]:
+        if _require_user_header(x_user_id) != user_id:
+            raise HTTPException(status_code=403, detail="Can only read your own ledger")
+        with db.session() as session:
+            return checkout.user_ledger(session, user_id, limit)
 
     app.include_router(build_public_router(ctx))
     return app

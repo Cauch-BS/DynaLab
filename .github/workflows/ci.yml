@@ -117,7 +117,7 @@ jobs:
           uv run --no-project \
             --with fastapi --with sqlalchemy --with httpx --with python-multipart --with pydantic --with numpy \
             --with scipy --with tables --with prody --with pytest \
-            pytest -v tests/api/test_control_plane.py tests/api/test_public_api_and_rate_limits.py
+            pytest -v tests/api/test_control_plane.py tests/api/test_public_api_and_rate_limits.py tests/api/test_billing_checkout.py
 
       - name: Run DynaLab MCP server gate (Test #21)
         run: |

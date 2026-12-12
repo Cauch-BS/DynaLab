@@ -75,3 +75,13 @@ Limits are enforced per process (token buckets in memory). That is exact for the
 `dynalab_mcp` exposes the public API to MCP clients (Claude Code, Claude Desktop) over stdio or streamable HTTP. It uses an API key, so agents inherit the same scopes, ownership checks, and rate limits. Copy `.mcp.json.example` to `.mcp.json` (or your client's config) and set `DYNALAB_API_URL` / `DYNALAB_API_KEY`.
 
 Tools: `dynalab_whoami`, `dynalab_job_spec_schema`, `dynalab_estimate`, `dynalab_submit_job`, `dynalab_list_jobs`, `dynalab_get_job`, `dynalab_job_ledger`, `dynalab_cancel_job`, `dynalab_bg_capabilities`, `dynalab_start_bg_run`, `dynalab_get_bg_run`, `dynalab_launch_bg_run`. Each credit-spending tool requires a `max_vcpu_min` budget and refuses above it without spending. A 429 comes back as a tool error that tells the agent how long to wait.
+
+## Credit packs (Studio billing)
+
+`GET /v1/billing/config` returns the billing `mode` and the credit `packs`. `POST /v1/billing/checkout {pack_id}` then behaves by mode:
+
+- **`stripe_test`**: used when `STRIPE_SECRET_KEY` is an `sk_test_` key. The call returns a Stripe-hosted Checkout `url`. After payment, Stripe calls `/v1/billing/webhooks/stripe`, which needs `STRIPE_WEBHOOK_SECRET` and a webhook endpoint in the Stripe dashboard. The handler credits the pack once, keyed by event id. Live keys are refused.
+- **`demo`**: used when `DYNALAB_BILLING_DEMO=1` and no Stripe key is set. The checkout happens in the app, with no card fields. `POST /v1/billing/demo/complete {checkout_id}` sends a synthetic `checkout.session.completed` event through the same handler. Each account is limited to 3 demo purchases.
+- **`disabled`**: checkout returns 503.
+
+`GET /v1/users/{id}/ledger` lists the account's credit ledger, newest first. Only the account's owner can read it.
