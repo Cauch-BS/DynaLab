@@ -137,6 +137,16 @@ jobs:
           mkdir -p wasm/dist
           docker build --target artifacts --output type=local,dest=wasm/dist -f wasm/Containerfile .
 
+      - name: Set up Rust toolchain (wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build browser Boltzmann generator (upside-bg -> wasm32)
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.129 --locked
+          bg/upside-bg-wasm/build.sh
+
       - name: Set up Node.js and uv
         uses: actions/setup-node@v4
         with:
@@ -209,6 +219,7 @@ jobs:
         run: |
           cd bg/upside-bg
           cargo test --release --no-default-features --features flex -- --nocapture
+          (cd ../upside-bg-wasm && cargo test --release)   # browser-build pipeline, run natively
           cargo build --release --no-default-features --features flex
 
       - name: Set up uv

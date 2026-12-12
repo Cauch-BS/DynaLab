@@ -1,0 +1,29 @@
+[package]
+name = "upside-bg-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Browser build of upside-bg: Burn CPU (flex) training + sampling for the Web Studio; scoring stays in Upside's WASM engine"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+upside-bg = { path = "../upside-bg", default-features = false, features = ["flex"] }
+burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "flex"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Pinned to the wasm-bindgen-cli in nixpkgs (the CLI and crate versions must match exactly).
+wasm-bindgen = "=0.2.129"
+
+# All three getrandom majors appear in the dependency tree; each needs its browser backend switched on.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

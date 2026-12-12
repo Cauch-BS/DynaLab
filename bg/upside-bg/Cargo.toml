@@ -12,11 +12,14 @@ wgpu = ["burn/wgpu"]
 
 [dependencies]
 burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "optim"] }
-libloading = "0.8"
 rand = "0.8"
 rand_distr = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+# libupside.so is loaded at runtime on native targets only; the browser build scores with Upside's WASM engine.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = "0.8"
 
 [dev-dependencies]
 approx = "0.5"

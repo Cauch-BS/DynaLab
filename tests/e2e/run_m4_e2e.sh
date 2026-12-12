@@ -43,6 +43,13 @@ done
 mkdir -p web/studio/public/wasm
 cp -f wasm/dist/upside.mjs wasm/dist/upside.wasm web/studio/public/wasm/
 
+# Browser Boltzmann generator (Rust/Burn -> wasm32); built on demand if missing
+if [[ ! -f bg/upside-bg-wasm/dist/upside_bg_wasm_bg.wasm ]]; then
+  bg/upside-bg-wasm/build.sh
+fi
+mkdir -p web/studio/public/bg
+cp -f bg/upside-bg-wasm/dist/upside_bg_wasm.js bg/upside-bg-wasm/dist/upside_bg_wasm_bg.wasm web/studio/public/bg/
+
 # Start FastAPI control plane on 127.0.0.1:8011
 DATABASE_URL="sqlite:///$TMP_DB" \
 ARTIFACT_STORE_URI="file://$TMP_STORE" \
