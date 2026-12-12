@@ -1778,3 +1778,39 @@ h2 {
     right: auto;
   }
 }
+
+/* ---------- in-browser Boltzmann seeding progress ---------- */
+.bg-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 44px;
+  padding: 6px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+}
+.bg-progress > [data-testid="bg-phase"] {
+  flex: 1 1 200px;
+}
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--hair);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}
+[data-testid="bg-ran-on"] {
+  text-align: right;
+}

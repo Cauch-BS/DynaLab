@@ -6,11 +6,12 @@ import { RunsView } from "./views/RunsView";
 import { AtlasView } from "./views/AtlasView";
 import { BillingView } from "./views/BillingView";
 import { LoginView } from "./views/LoginView";
+import { compileUp, extractTrajectory } from "./lib/serverTools";
 import { ApiView } from "./views/ApiView";
 import { RateLimitNotice } from "./components/ui";
 import { ApiError, errorText, getJson, request, triggerDownload } from "./lib/api";
 import { DEFAULT_DRAFT, buildJobSpec, draftFromSpec } from "./lib/spec";
-import type { ByocTarget, Draft, JobResponse, JobSpec, LocalRun, RunEvent, Trajectory } from "./lib/types";
+import type { ByocTarget, Draft, JobResponse, JobSpec, LocalRun, RunEvent } from "./lib/types";
 import type { ProgressSample } from "./workers/upsideWorker";
 
 export type Route =
@@ -407,16 +408,16 @@ export default function App() {
         try {
           // Browser WASM runs a single replica at the first temperature.
           const wasmSpec: JobSpec = { ...spec, temperatures: [spec.temperatures[0]], replica_interval: 0 };
-          const compileRes = await request("/v1/tools/compile-up", { json: wasmSpec });
-          const upBuf = new Uint8Array(await compileRes.arrayBuffer());
-          const jobHash = compileRes.headers.get("X-Job-Hash") || "";
+          // Boltzmann seeds come one per replica; the single browser replica starts from R0's seed.
+          if (spec.initial_structures && spec.initial_structures.length > 1) wasmSpec.initial_structures = [spec.initial_structures[0]];
+          const { upBytes: upBuf, jobHash } = await compileUp(wasmSpec);
           if (stopped.current.has(id)) return;
           patchRun(id, {
             jobHash,
             status: "running",
             statusMsg: "Running Upside WASM SIMD128 in Web Worker...",
           });
-          logEvent(id, `Compiled .up · ${(upBuf.byteLength / 1024 / 1024).toFixed(2)} MB · hash ${jobHash.slice(0, 12)}…`);
+          logEvent(id, `Compiled .up · ${(upBuf.byteLength / 1024 / 1024).toFixed(2)} MB${jobHash ? ` · hash ${jobHash.slice(0, 12)}…` : ""}`);
 
           const worker = new Worker(new URL("./workers/upsideWorker.ts", import.meta.url), { type: "module" });
           workers.current[id] = worker;
@@ -470,9 +471,7 @@ export default function App() {
           });
           logEvent(id, `WASM finished${perf ? ` · ${perf}` : ""}`);
 
-          const fd = new FormData();
-          fd.append("file", new Blob([result.outputUpBytes.slice()], { type: "application/octet-stream" }), `${spec.name}.up`);
-          const traj = await getJson<Trajectory>("/v1/tools/extract-trajectory", { body: fd });
+          const traj = await extractTrajectory(result.outputUpBytes);
           patchRun(id, {
             traj,
             status: "completed",

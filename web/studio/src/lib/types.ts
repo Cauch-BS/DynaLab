@@ -129,6 +129,8 @@ export interface BGCapabilities {
   max_samples: number;
   /** What backend "auto" resolves to here: "flex" (CPU) or "wgpu" (GPU first, CPU fallback). */
   auto_backend?: string;
+  /** False on the public site: the server runs no computation (compile, extract, BG training, BYOC upload). */
+  server_compute?: boolean;
 }
 
 export interface BGMetrics {
@@ -146,7 +148,14 @@ export interface BGMetrics {
   mean_energy_reweighted: number;
   min_energy: number;
   train_seconds: number;
-  sample_seconds: number;
+  sample_seconds?: number;
+  /** Browser runs only: per-phase wall times measured in JS. */
+  score_seconds?: number;
+  load_seconds?: number;
+  read_seconds?: number;
+  reweight_seconds?: number;
+  total_seconds?: number;
+  threads?: number;
 }
 
 export interface BGSeed {
@@ -159,7 +168,7 @@ export interface BGSeed {
 export interface BGRun {
   id: string;
   user_id: string;
-  status: "queued" | "running" | "completed" | "failed";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
   tier: "tier2" | "tier3";
   backend: string | null;
   created_at: string;

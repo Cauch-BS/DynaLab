@@ -835,7 +835,7 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
                 </button>
               )}
             </div>
-            <div className="muted small">Saving uploads the .up as a completed BYOC run, usable as Boltzmann-generator training data.</div>
+            <div className="muted small">Saving uploads the .up as a completed BYOC run, usable for server-side Boltzmann training.</div>
           </div>
         )}
         {job && (

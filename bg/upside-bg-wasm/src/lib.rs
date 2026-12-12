@@ -15,6 +15,17 @@ use upside_bg::trainer::{
 };
 use wasm_bindgen::prelude::*;
 
+/// `await initThreadPool(n)` once after `init()`, inside a Worker, to train on n threads.
+/// Only present in the threaded build (dist-threads/); the single-threaded build has no pool.
+#[cfg(all(feature = "threads", target_arch = "wasm32"))]
+pub use wasm_bindgen_rayon::init_thread_pool;
+
+/// Whether this build was compiled with the thread pool (so callers can report it).
+#[wasm_bindgen]
+pub fn threaded() -> bool {
+    cfg!(feature = "threads")
+}
+
 #[derive(Deserialize)]
 pub struct TrainProtein {
     pub fasta: String,

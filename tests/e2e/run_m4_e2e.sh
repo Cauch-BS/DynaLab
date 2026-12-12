@@ -49,6 +49,10 @@ if [[ ! -f bg/upside-bg-wasm/dist/upside_bg_wasm_bg.wasm ]]; then
 fi
 mkdir -p web/studio/public/bg
 cp -f bg/upside-bg-wasm/dist/upside_bg_wasm.js bg/upside-bg-wasm/dist/upside_bg_wasm_bg.wasm web/studio/public/bg/
+# Multithreaded flavour (wasm-bindgen-rayon; its worker helper lives under snippets/).
+if [ -d bg/upside-bg-wasm/dist-threads ]; then
+  rm -rf web/studio/public/bg/threads && cp -r bg/upside-bg-wasm/dist-threads web/studio/public/bg/threads
+fi
 
 # Start FastAPI control plane on 127.0.0.1:8011
 DATABASE_URL="sqlite:///$TMP_DB" \

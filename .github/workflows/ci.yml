@@ -141,6 +141,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: rust-src # the threaded build rebuilds std with atomics
 
       - name: Build browser Boltzmann generator (upside-bg -> wasm32)
         run: |

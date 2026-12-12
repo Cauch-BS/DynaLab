@@ -1,9 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AppApi } from "../App";
 import { ApiError, errorText, getJson } from "../lib/api";
+import {
+  BROWSER_LIMITS,
+  PHASE_LABEL,
+  browserBGSupported,
+  loadLocalBGRuns,
+  saveLocalBGRuns,
+  seededSpec,
+  sequenceOf,
+  startBrowserBG,
+  type LocalBGRun,
+  type PhaseUpdate,
+} from "../lib/bgLocal";
 import { replicaColors } from "../lib/colors";
 import { fmt } from "../lib/spec";
-import type { BGCapabilities, BGRun, ExecutionMode, JobResponse, JobSpec } from "../lib/types";
+import type { BGCapabilities, BGRun, ExecutionMode, JobResponse, JobSpec, LocalRun } from "../lib/types";
 import { RateLimitNotice, Row, StatusPill, type Tone } from "./ui";
 
 type CapState =
@@ -12,32 +24,54 @@ type CapState =
   | { kind: "ratelimited"; retryAfter: number | null }
   | { kind: "ok"; caps: BGCapabilities };
 
+/** "browser" runs upside-bg as WebAssembly in this tab; the rest are the server's `backend` values. */
+type Hardware = "browser" | "auto" | "flex" | "wgpu";
+type AnyRun = BGRun | LocalBGRun;
+const isLocal = (r: AnyRun | null | undefined): r is LocalBGRun => Boolean(r && (r as LocalBGRun).local);
+
 const STATUS_TONE: Record<BGRun["status"], Tone> = {
   queued: "muted",
   running: "accent",
   completed: "ink",
   failed: "stop",
+  cancelled: "muted",
 };
+
+const PARITY_NOTE =
+  "Energies come from Upside compiled to WebAssembly. They track the native server engine closely (median difference 0.2 %, correlation 0.9999 on a 256-sample test) but differ by more than 1 unit on about a fifth of strained samples, so browser and server runs can pick different seeds.";
+
+function ranOn(r: AnyRun): string {
+  if (isLocal(r)) return "your browser (WebAssembly)";
+  return r.backend === "wgpu" ? "server — GPU (wgpu)" : r.backend === "flex" ? "server — CPU (flex)" : r.backend ? `server — ${r.backend}` : "—";
+}
 
 export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boolean }> = ({ app, spec, hasStructure }) => {
   const { userId } = app;
   const [cap, setCap] = useState<CapState>({ kind: "loading" });
   const [capTick, setCapTick] = useState(0);
-  const [tier, setTier] = useState<"tier2" | "tier3">("tier3");
+  const [tier, setTier] = useState<"tier2" | "tier3">("tier2");
+  const [hardware, setHardware] = useState<Hardware>(browserBGSupported() ? "browser" : "auto");
   const [sourceJob, setSourceJob] = useState<string>("");
   const [trainJobs, setTrainJobs] = useState<string[]>([]);
+  const [sourceLocal, setSourceLocal] = useState<string>("");
+  const [trainLocal, setTrainLocal] = useState<string[]>([]);
   const [targetT, setTargetT] = useState<number>(Math.min(...spec.temperatures));
   const [nSamples, setNSamples] = useState<number>(512);
   const [epochs, setEpochs] = useState<string>("");
-  const [backend, setBackend] = useState<string>("auto");
   const [serverJobs, setServerJobs] = useState<JobResponse[] | null>(null);
   const [recent, setRecent] = useState<BGRun[]>([]);
-  const [active, setActive] = useState<BGRun | null>(null);
+  const [localHistory, setLocalHistory] = useState<LocalBGRun[]>(() => loadLocalBGRuns(userId));
+  const [active, setActive] = useState<AnyRun | null>(null);
   const [error, setError] = useState<string>("");
   const [rateLimit, setRateLimit] = useState<{ retryAfter: number | null; what: string } | null>(null);
   const [busy, setBusy] = useState<"" | "start" | "launch">("");
   const [launchMode, setLaunchMode] = useState<ExecutionMode>("cloud_batch");
+  const [job, setJob] = useState<{ phase: PhaseUpdate; startedAt: number; cancel: () => void } | null>(null);
+  const [, setTick] = useState(0);
   const pollRef = useRef<number | null>(null);
+  const onBrowser = hardware === "browser";
+  // Server seeding only where the server may compute (never on the public site) and has upside-bg.
+  const serverOk = cap.kind === "ok" && cap.caps.server_compute !== false && cap.caps.available;
 
   const handleErr = useCallback((err: unknown, what: string) => {
     if (err instanceof ApiError && err.rateLimited) {
@@ -48,7 +82,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
     }
   }, []);
 
-  // Capabilities (404/501 => backend not deployed; never crash).
+  // Server capabilities only gate the "DynaLab server" hardware; browser runs work without them.
   useEffect(() => {
     let cancelled = false;
     setCap({ kind: "loading" });
@@ -57,6 +91,8 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
         if (cancelled) return;
         if (!caps || typeof caps.available !== "boolean") {
           setCap({ kind: "unavailable", reason: "The server returned an unexpected capabilities response." });
+        } else if (caps.server_compute === false) {
+          setCap({ kind: "ok", caps });
         } else if (!caps.available) {
           const missing = [!caps.binary && "upside-bg binary", !caps.libupside && "libupside"].filter(Boolean);
           setCap({
@@ -65,7 +101,6 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
           });
         } else {
           setCap({ kind: "ok", caps });
-          setNSamples((n) => Math.min(n, caps.max_samples || n));
         }
       })
       .catch((err) => {
@@ -76,7 +111,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
             kind: "unavailable",
             reason:
               err instanceof ApiError && err.notDeployed
-                ? "This server does not expose the /v1/bg API yet."
+                ? "This server does not expose the /v1/bg API."
                 : `Could not reach the capabilities endpoint (${errorText(err)}).`,
           });
       });
@@ -85,35 +120,68 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
     };
   }, [capTick]);
 
-  // Recent BG runs and completed source jobs (only when the feature is available).
+  // Fall back to the browser when the server cannot run the generator.
   useEffect(() => {
-    if (cap.kind !== "ok" || !userId) return;
+    if (cap.kind !== "loading" && !serverOk && !onBrowser) setHardware("browser");
+  }, [cap.kind, serverOk, onBrowser]);
+
+  useEffect(() => {
+    if (!serverOk || !userId) return;
     getJson<BGRun[]>("/v1/bg/runs?limit=20", { userId })
       .then((rs) => setRecent(Array.isArray(rs) ? rs : []))
       .catch((err) => handleErr(err, "Listing seeding runs"));
     getJson<JobResponse[]>("/v1/jobs?limit=20", { userId })
       .then((js) => setServerJobs(Array.isArray(js) ? js : []))
       .catch(() => setServerJobs(null));
-  }, [cap.kind, userId, handleErr]);
+  }, [serverOk, userId, handleErr]);
 
+  // ---- training sources ----
+  const targetSeq = useMemo(() => sequenceOf(spec), [spec]);
   const completedJobs = useMemo(() => {
     const byId: Record<string, JobResponse> = { ...app.jobs };
     for (const j of serverJobs ?? []) byId[j.id] = j;
     return Object.values(byId).filter((j) => j.status === "completed");
   }, [app.jobs, serverJobs]);
+  const browserRuns = useMemo(
+    () =>
+      Object.values(app.localRuns)
+        .filter((r): r is LocalRun & { upBytes: Uint8Array } => r.status === "completed" && Boolean(r.upBytes))
+        .sort((a, b) => b.createdAt - a.createdAt),
+    [app.localRuns]
+  );
+  const sameProteinRuns = useMemo(
+    () => browserRuns.filter((r) => targetSeq && sequenceOf(r.spec) === targetSeq),
+    [browserRuns, targetSeq]
+  );
 
   useEffect(() => {
     if (!sourceJob && completedJobs.length) setSourceJob(completedJobs[0].id);
     if (completedJobs.length) setTrainJobs((prev) => (prev.length ? prev : completedJobs.slice(0, 1).map((j) => j.id)));
   }, [completedJobs, sourceJob]);
+  useEffect(() => {
+    if (!sameProteinRuns.some((r) => r.id === sourceLocal)) setSourceLocal(sameProteinRuns[0]?.id ?? "");
+  }, [sameProteinRuns, sourceLocal]);
+  useEffect(() => {
+    if (browserRuns.length) setTrainLocal((prev) => (prev.length ? prev : browserRuns.slice(0, 1).map((r) => r.id)));
+  }, [browserRuns]);
 
   useEffect(() => {
     setTargetT((t) => (spec.temperatures.includes(t) ? t : Math.min(...spec.temperatures)));
   }, [spec.temperatures]);
 
-  // Poll the active run until it settles; back off on 429 using Retry-After.
+  // Elapsed-time ticker while a browser run is in flight; terminate it if the panel unmounts.
   useEffect(() => {
-    if (!active || active.status === "completed" || active.status === "failed") return;
+    if (!job) return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 250);
+    return () => window.clearInterval(t);
+  }, [job]);
+  const jobRef = useRef(job);
+  jobRef.current = job;
+  useEffect(() => () => jobRef.current?.cancel(), []);
+
+  // Poll an active server run until it settles; back off on 429 using Retry-After.
+  useEffect(() => {
+    if (!active || isLocal(active) || active.status === "completed" || active.status === "failed") return;
     let cancelled = false;
     const tick = async () => {
       let delay = 2000;
@@ -141,14 +209,86 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active?.id, active?.status === "completed" || active?.status === "failed"]);
 
-  const start = async () => {
-    setError("");
-    setRateLimit(null);
-    if (!userId) return setError("Control plane unavailable: no user session.");
-    if (!hasStructure) return setError("Load a structure first: the generator is built for this sequence.");
-    if (tier === "tier2" && !sourceJob) return setError("Pick a finished run of this protein to train on.");
-    if (tier === "tier3" && trainJobs.length === 0)
-      return setError("Pick at least one finished run (up to 8) to transfer from.");
+  const remember = (r: LocalBGRun) =>
+    setLocalHistory((prev) => {
+      const next = [r, ...prev.filter((p) => p.id !== r.id)];
+      saveLocalBGRuns(userId, next);
+      return next;
+    });
+
+  const maxSamples = !onBrowser && cap.kind === "ok" ? cap.caps.max_samples : BROWSER_LIMITS.maxSamples;
+
+  const startBrowser = () => {
+    const sources =
+      tier === "tier2"
+        ? sameProteinRuns.filter((r) => r.id === sourceLocal)
+        : browserRuns.filter((r) => trainLocal.includes(r.id)).slice(0, 8);
+    if (tier === "tier2" && !sources.length) return setError("Pick a finished browser run of this protein to train on.");
+    if (tier === "tier3" && !sources.length) return setError("Pick at least one finished browser run (up to 8) to transfer from.");
+    const ep = epochs.trim() ? Number(epochs) : BROWSER_LIMITS.defaultEpochs;
+    if (!Number.isInteger(ep) || ep < 1 || ep > BROWSER_LIMITS.maxEpochs)
+      return setError(`Epochs must be a whole number from 1 to ${BROWSER_LIMITS.maxEpochs} for browser runs.`);
+    if (!Number.isInteger(nSamples) || nSamples < 16 || nSamples > BROWSER_LIMITS.maxSamples)
+      return setError(`Samples must be from 16 to ${BROWSER_LIMITS.maxSamples} for browser runs.`);
+    const now = new Date().toISOString();
+    const base: LocalBGRun = {
+      local: true,
+      id: `local-${Date.now().toString(36)}`,
+      user_id: userId ?? "",
+      status: "running",
+      tier,
+      backend: "flex-wasm",
+      created_at: now,
+      updated_at: now,
+      metrics: null,
+      seeds: null,
+      energy_histogram: null,
+      error_message: null,
+      seeded_job_id: null,
+      spec: { ...spec, seeder: "upside_bg" },
+      seed_coords: null,
+      source_label: sources.map((r) => `${r.spec.name} (${r.id})`).join(", "),
+    };
+    setActive(base);
+    const handle = startBrowserBG(
+      { spec: base.spec, tier, sources, targetTemperature: targetT, nSamples, epochs: ep, seed: spec.seed },
+      (p) => setJob((j) => (j ? { ...j, phase: p } : j))
+    );
+    setJob({ phase: { phase: "compiling", detail: "" }, startedAt: performance.now(), cancel: handle.cancel });
+    handle.promise
+      .then((res) => {
+        const done: LocalBGRun = {
+          ...base,
+          status: "completed",
+          updated_at: new Date().toISOString(),
+          metrics: res.metrics as unknown as LocalBGRun["metrics"],
+          seeds: res.seeds,
+          energy_histogram: res.energy_histogram,
+          seed_coords: res.seed_coords,
+          n_train_frames: res.n_train_frames,
+          energy_nonfinite: res.energy_nonfinite,
+        };
+        setActive(done);
+        remember(done);
+      })
+      .catch((err: Error) => {
+        const cancelled = err.message === "Cancelled";
+        const failed: LocalBGRun = {
+          ...base,
+          status: cancelled ? "cancelled" : "failed",
+          updated_at: new Date().toISOString(),
+          error_message: cancelled ? null : err instanceof ApiError && err.rateLimited ? errorText(err) : err.message,
+        };
+        setActive(failed);
+        if (!cancelled) remember(failed);
+        if (err instanceof ApiError && err.rateLimited) setRateLimit({ retryAfter: err.retryAfter, what: "compiling the energy model" });
+      })
+      .finally(() => setJob(null));
+  };
+
+  const startServer = async () => {
+    if (tier === "tier2" && !sourceJob) return setError("Pick a finished server run of this protein to train on.");
+    if (tier === "tier3" && trainJobs.length === 0) return setError("Pick at least one finished server run (up to 8) to transfer from.");
     setBusy("start");
     try {
       const body: Record<string, unknown> = {
@@ -156,7 +296,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
         spec: { ...spec, seeder: "upside_bg" },
         target_temperature: targetT,
         n_samples: nSamples,
-        backend,
+        backend: hardware,
       };
       if (tier === "tier2") body.source_job_id = sourceJob;
       else body.train_job_ids = trainJobs;
@@ -172,27 +312,51 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
     }
   };
 
+  const start = () => {
+    setError("");
+    setRateLimit(null);
+    if (!userId) return setError("Control plane unavailable: no user session.");
+    if (!hasStructure) return setError("Load a structure first: the generator is built for this sequence.");
+    if (onBrowser) startBrowser();
+    else void startServer();
+  };
+
+  const launchOverrides = {
+    duration: spec.duration,
+    frame_interval: spec.frame_interval,
+    replica_interval: spec.replica_interval > 0 ? spec.replica_interval : 20,
+  };
+
   const launch = async () => {
     if (!active || !userId) return;
     setError("");
     setRateLimit(null);
     setBusy("launch");
     try {
+      if (isLocal(active)) {
+        const seeded = seededSpec(active, launchOverrides);
+        if (launchMode === "wasm_client") {
+          // Browser runs simulate one replica; it starts from the R0 (lowest-temperature) seed.
+          app.runWasm(seeded);
+          return;
+        }
+        const job = await app.submitCloud(seeded);
+        const next = { ...active, seeded_job_id: job.id };
+        setActive(next);
+        remember(next);
+        app.navigate({ page: "run", id: job.id });
+        return;
+      }
       const job = await getJson<JobResponse>(`/v1/bg/runs/${encodeURIComponent(active.id)}/launch`, {
         userId,
-        json: {
-          execution_mode: launchMode,
-          duration: spec.duration,
-          frame_interval: spec.frame_interval,
-          replica_interval: spec.replica_interval > 0 ? spec.replica_interval : 20,
-        },
+        json: { execution_mode: launchMode, ...launchOverrides },
       });
       const seeds = [...(active.seeds ?? [])].sort((a, b) => a.replica_index - b.replica_index);
       const launchedSpec: JobSpec = {
         ...spec,
         seeder: "upside_bg",
         temperatures: seeds.length ? seeds.map((s) => s.temperature) : spec.temperatures,
-        replica_interval: spec.replica_interval > 0 ? spec.replica_interval : 20,
+        replica_interval: launchOverrides.replica_interval,
       };
       app.registerJob(job, launchedSpec);
       setActive({ ...active, seeded_job_id: job.id });
@@ -205,51 +369,18 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
     }
   };
 
-  if (cap.kind === "loading") {
-    return (
-      <section className="card sec" aria-label="Boltzmann seeding" data-testid="bg-panel">
-        <span className="lbl">Boltzmann seeding</span>
-        <span className="muted">Checking server capabilities…</span>
-      </section>
-    );
-  }
-  if (cap.kind === "ratelimited") {
-    return (
-      <section className="card sec" aria-label="Boltzmann seeding" data-testid="bg-panel">
-        <span className="lbl">Boltzmann seeding</span>
-        <RateLimitNotice retryAfter={cap.retryAfter} what="capability checks" testId="bg-rate-limit" />
-        <button type="button" className="btn btn-sm" onClick={() => setCapTick((t) => t + 1)}>
-          Check again
-        </button>
-      </section>
-    );
-  }
-  if (cap.kind === "unavailable") {
-    return (
-      <section className="card sec" aria-label="Boltzmann seeding" data-testid="bg-panel">
-        <span className="lbl">Boltzmann seeding</span>
-        <div className="notice" role="status" data-testid="bg-unavailable">
-          <strong>Boltzmann seeding unavailable on this server.</strong> {cap.reason}
-        </div>
-        <p className="muted small flush">Switch “Initial structures” to Native / random to run without generator seeds.</p>
-        <button type="button" className="btn btn-sm" onClick={() => setCapTick((t) => t + 1)}>
-          Check again
-        </button>
-      </section>
-    );
-  }
-
-  const caps = cap.caps;
   const m = active?.metrics ?? null;
   const seeds = active?.seeds ? [...active.seeds].sort((a, b) => a.replica_index - b.replica_index) : null;
   const seedColors = replicaColors(seeds?.length ?? 1);
+  const runs: AnyRun[] = [...localHistory, ...(serverOk ? recent : [])].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  const elapsed = job ? (performance.now() - job.startedAt) / 1000 : 0;
 
   return (
     <section className="card" aria-label="Boltzmann seeding" data-testid="bg-panel">
       <div className="sec">
         <div className="sec-head">
           <span className="lbl">Boltzmann seeding</span>
-          <span className="m muted small">max {caps.max_samples.toLocaleString("en-US")} samples</span>
+          <span className="m muted small">{onBrowser ? "runs in your browser" : "runs on the DynaLab server"}</span>
         </div>
         <fieldset className="radio-set">
           <legend className="ink2">Train the generator</legend>
@@ -268,11 +399,25 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
             </span>
           </label>
         </fieldset>
-        {tier === "tier2" && (
+
+        {tier === "tier2" && onBrowser && (
           <label className="field">
-            <span>Finished run of this protein</span>
+            <span>Finished browser run of this protein</span>
+            <select value={sourceLocal} onChange={(e) => setSourceLocal(e.target.value)} data-testid="bg-source-local">
+              {sameProteinRuns.length === 0 && <option value="">No finished browser runs of this protein yet</option>}
+              {sameProteinRuns.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.spec.name} · {r.id} · {r.traj?.n_frames ?? "?"} frames
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {tier === "tier2" && !onBrowser && (
+          <label className="field">
+            <span>Finished server run of this protein</span>
             <select value={sourceJob} onChange={(e) => setSourceJob(e.target.value)} data-testid="bg-source-job">
-              {completedJobs.length === 0 && <option value="">No completed runs yet</option>}
+              {completedJobs.length === 0 && <option value="">No finished server runs yet</option>}
               {completedJobs.map((j) => (
                 <option key={j.id} value={j.id}>
                   {j.name} · {j.id}
@@ -283,28 +428,47 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
         )}
         {tier === "tier3" && (
           <fieldset className="radio-set" data-testid="bg-train-jobs">
-            <legend className="ink2">Runs to learn from · {trainJobs.length} of 8</legend>
-            {completedJobs.length === 0 && <span className="muted small">No completed runs yet.</span>}
-            {completedJobs.slice(0, 20).map((j) => (
-              <label key={j.id} className="check">
-                <input
-                  type="checkbox"
-                  checked={trainJobs.includes(j.id)}
-                  disabled={!trainJobs.includes(j.id) && trainJobs.length >= 8}
-                  onChange={(e) =>
-                    setTrainJobs((prev) => (e.target.checked ? [...prev, j.id] : prev.filter((x) => x !== j.id)))
-                  }
-                />
-                <span>
-                  {j.name} <span className="m muted small">{j.id}</span>
-                </span>
-              </label>
-            ))}
+            <legend className="ink2">
+              Runs to learn from · {(onBrowser ? trainLocal : trainJobs).length} of 8
+            </legend>
+            {(onBrowser ? browserRuns.length : completedJobs.length) === 0 && <span className="muted small">No finished runs yet.</span>}
+            {onBrowser
+              ? browserRuns.slice(0, 20).map((r) => (
+                  <label key={r.id} className="check">
+                    <input
+                      type="checkbox"
+                      checked={trainLocal.includes(r.id)}
+                      disabled={!trainLocal.includes(r.id) && trainLocal.length >= 8}
+                      onChange={(e) => setTrainLocal((prev) => (e.target.checked ? [...prev, r.id] : prev.filter((x) => x !== r.id)))}
+                    />
+                    <span>
+                      {r.spec.name} <span className="m muted small">{r.id} · {sequenceOf(r.spec).length} res</span>
+                    </span>
+                  </label>
+                ))
+              : completedJobs.slice(0, 20).map((j) => (
+                  <label key={j.id} className="check">
+                    <input
+                      type="checkbox"
+                      checked={trainJobs.includes(j.id)}
+                      disabled={!trainJobs.includes(j.id) && trainJobs.length >= 8}
+                      onChange={(e) => setTrainJobs((prev) => (e.target.checked ? [...prev, j.id] : prev.filter((x) => x !== j.id)))}
+                    />
+                    <span>
+                      {j.name} <span className="m muted small">{j.id}</span>
+                    </span>
+                  </label>
+                ))}
           </fieldset>
         )}
-        {completedJobs.length === 0 && (
+        {onBrowser && (tier === "tier2" ? sameProteinRuns.length === 0 : browserRuns.length === 0) && (
           <p className="muted small flush">
-            Finish a run first: run in the browser, then use “Save to server” in its Run log, or complete a cloud/BYOC run.
+            Finish a run in this tab first (“Run in browser · free”). Browser runs stay in this tab’s memory; reloading the page clears them.
+          </p>
+        )}
+        {!onBrowser && completedJobs.length === 0 && (
+          <p className="muted small flush">
+            Finish a cloud run, or use “Save to server” in a browser run’s Run log, to train on the server.
           </p>
         )}
         <div className="form-grid">
@@ -324,7 +488,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
               type="number"
               className="m"
               min={16}
-              max={caps.max_samples}
+              max={maxSamples}
               value={nSamples}
               onChange={(e) => setNSamples(Number(e.target.value))}
               data-testid="bg-samples"
@@ -340,18 +504,36 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
                 type="number"
                 className="m"
                 min={1}
-                placeholder="server default"
+                max={onBrowser ? BROWSER_LIMITS.maxEpochs : undefined}
+                placeholder={onBrowser ? `default ${BROWSER_LIMITS.defaultEpochs}` : "server default"}
                 value={epochs}
                 onChange={(e) => setEpochs(e.target.value)}
                 data-testid="bg-epochs"
               />
             </label>
-            <HardwarePicker caps={caps} value={backend} onChange={setBackend} />
+            <HardwarePicker cap={cap} serverOk={serverOk} value={hardware} onChange={setHardware} onRetry={() => setCapTick((t) => t + 1)} />
           </div>
         </details>
-        <button type="button" className="btn btn-primary" onClick={start} disabled={busy === "start" || !userId} data-testid="bg-start-btn">
-          {busy === "start" ? "Starting…" : "Train & sample seeds"}
-        </button>
+        {job ? (
+          <div className="bg-progress" role="status" aria-live="polite" data-testid="bg-progress">
+            <span className="spinner" aria-hidden="true" />
+            <span data-testid="bg-phase">
+              {PHASE_LABEL[job.phase.phase]}
+              {job.phase.phase === "scoring" && job.phase.total ? ` ${job.phase.done ?? 0} / ${job.phase.total}` : ""}
+              {job.phase.detail ? <span className="muted"> · {job.phase.detail}</span> : null}
+            </span>
+            <span className="m muted" data-testid="bg-elapsed">
+              {elapsed.toFixed(1)} s
+            </span>
+            <button type="button" className="btn btn-sm btn-stop" onClick={() => job.cancel()} data-testid="bg-cancel-btn">
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button type="button" className="btn btn-primary" onClick={start} disabled={busy === "start" || !userId} data-testid="bg-start-btn">
+            {busy === "start" ? "Starting…" : onBrowser ? "Train & sample seeds in this browser" : "Train & sample seeds on the server"}
+          </button>
+        )}
         {rateLimit && <RateLimitNotice retryAfter={rateLimit.retryAfter} what={rateLimit.what.toLowerCase()} testId="bg-rate-limit" />}
         {error && (
           <div className="notice notice-warn" role="alert" data-testid="bg-error">
@@ -363,15 +545,32 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
       {active && (
         <div className="sec" data-testid="bg-run">
           <div className="sec-head">
-            <span className="m strong">{active.id}</span>
+            <span className={`strong ${isLocal(active) ? "" : "m"}`}>{isLocal(active) ? "Local run" : active.id}</span>
             <StatusPill tone={STATUS_TONE[active.status]} testId="bg-status">
-              {active.status === "queued" ? "Queued" : active.status === "running" ? "Training & sampling" : active.status === "completed" ? "Seeds ready" : "Failed"}
+              {active.status === "queued"
+                ? "Queued"
+                : active.status === "running"
+                  ? "Training & sampling"
+                  : active.status === "completed"
+                    ? "Seeds ready"
+                    : active.status === "cancelled"
+                      ? "Cancelled"
+                      : "Failed"}
             </StatusPill>
           </div>
           {active.error_message && <div className="notice notice-warn">{active.error_message}</div>}
           {m && (
             <dl className="dl" data-testid="bg-metrics">
-              <Row k="Ran on" v={hardwareName(active.backend)} />
+              <div className="dl-row">
+                <dt>Ran on</dt>
+                <dd data-testid="bg-ran-on" title={isLocal(active) ? PARITY_NOTE : undefined}>
+                  {ranOn(active)}
+                  {isLocal(active) && (
+                    <span className="muted small block">WASM energies can differ slightly from the server’s; seeds may differ.</span>
+                  )}
+                </dd>
+              </div>
+              {isLocal(active) && active.source_label && <Row k="Trained on" v={active.source_label} />}
               <Row k="Residues · torsions" v={`${m.n_res} · ${m.torsion_dim}`} mono />
               <Row k="NLL" v={`${fmt.n(m.initial_nll)} → ${fmt.n(m.final_nll)} (best val ${fmt.n(m.best_val_nll)})`} mono />
               <Row
@@ -382,7 +581,17 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
               <Row k="ESS, raw weights" v={`${fmt.n(m.ess_fraction_raw * 100, 1)} % · ${fmt.int(m.ess_raw)}`} mono />
               <Row k="⟨E⟩ raw → reweighted" v={`${fmt.n(m.mean_energy_raw, 1)} → ${fmt.n(m.mean_energy_reweighted, 1)}`} mono />
               <Row k="Min energy" v={fmt.n(m.min_energy, 1)} mono />
-              <Row k="Train · sample" v={`${fmt.n(m.train_seconds, 1)} s · ${fmt.n(m.sample_seconds, 1)} s`} mono />
+              {isLocal(active) ? (
+                <Row
+                  k="Train+sample · score · total"
+                  v={`${fmt.n(m.train_seconds, 1)} s · ${fmt.n(m.score_seconds, 1)} s · ${fmt.n(m.total_seconds, 1)} s${
+                    m.threads && m.threads > 1 ? ` · ${m.threads} threads` : ""
+                  }`}
+                  mono
+                />
+              ) : (
+                <Row k="Train · sample" v={`${fmt.n(m.train_seconds, 1)} s · ${fmt.n(m.sample_seconds, 1)} s`} mono />
+              )}
             </dl>
           )}
           {m && (m.ess < 5 || m.ess_fraction < 0.01) && (
@@ -435,8 +644,8 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
                 <span>Execute on</span>
                 <select value={launchMode} onChange={(e) => setLaunchMode(e.target.value as ExecutionMode)} data-testid="bg-launch-mode">
                   <option value="cloud_batch">Cloud Batch</option>
-                  <option value="byoc">Bring your own compute</option>
-                  <option value="wasm_client">Browser client</option>
+                  {!isLocal(active) && <option value="byoc">Bring your own compute</option>}
+                  <option value="wasm_client">{isLocal(active) ? "This browser (starts from the R0 seed)" : "Browser client"}</option>
                 </select>
               </label>
               {active.seeded_job_id ? (
@@ -453,17 +662,18 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
         </div>
       )}
 
-      {recent.length > 0 && (
+      {runs.length > 0 && (
         <div className="sec">
           <span className="lbl">Recent seeding runs</span>
           <ul className="plain-list" data-testid="bg-recent">
-            {recent.slice(0, 6).map((r) => (
+            {runs.slice(0, 8).map((r) => (
               <li key={r.id}>
-                <button type="button" className="link-btn" aria-pressed={active?.id === r.id} onClick={() => setActive(r)}>
-                  <span className="m">{r.id}</span>
+                <button type="button" className="link-btn" aria-pressed={active?.id === r.id} onClick={() => !job && setActive(r)}>
+                  <span className={isLocal(r) ? "" : "m"}>{isLocal(r) ? "Local run" : r.id}</span>
                 </button>
                 <span className="muted small">
-                  {r.tier === "tier2" ? "Trained on this run" : "Transferred"} · {r.status} · {fmt.iso(r.created_at)}
+                  {r.tier === "tier2" ? "Trained on this run" : "Transferred"} · {isLocal(r) ? "browser" : "server"} · {r.status} ·{" "}
+                  {fmt.iso(r.created_at)}
                 </span>
               </li>
             ))}
@@ -536,48 +746,82 @@ const EnergyHistogram: React.FC<{ h: { edges: number[]; raw: number[]; reweighte
   );
 };
 
-const HW_NAME: Record<string, string> = { flex: "CPU (flex)", wgpu: "GPU (wgpu)" };
-function hardwareName(b: string | null | undefined): string {
-  if (!b) return "—";
-  return HW_NAME[b] ?? b;
-}
-
-/** "Hardware" radio group: plain meaning first, the API value in small mono so it stays discoverable. */
-const HardwarePicker: React.FC<{ caps: BGCapabilities; value: string; onChange: (v: string) => void }> = ({ caps, value, onChange }) => {
-  const allowed = new Set(caps.backends);
-  const autoTo = caps.auto_backend ?? "flex";
+/** "Hardware": this browser (default) or the DynaLab server; plain meaning first, the API value in small mono. */
+const HardwarePicker: React.FC<{
+  cap: CapState;
+  serverOk: boolean;
+  value: Hardware;
+  onChange: (v: Hardware) => void;
+  onRetry: () => void;
+}> = ({ cap, serverOk, value, onChange, onRetry }) => {
+  const caps = cap.kind === "ok" ? cap.caps : null;
+  const allowed = new Set(caps?.backends ?? []);
+  const autoTo = caps?.auto_backend ?? "flex";
   const autoHint = autoTo === "wgpu" ? "GPU, falling back to CPU" : `on this server: ${autoTo === "flex" ? "CPU" : autoTo}`;
-  const opts: { v: string; label: string; tech: string; hint: string; enabled: boolean }[] = [
-    { v: "auto", label: "Automatic — server’s choice", tech: "auto", hint: autoHint, enabled: true },
-    { v: "flex", label: "CPU", tech: "flex", hint: "multithreaded CPU; fastest for proteins this size", enabled: allowed.has("flex") },
-    { v: "wgpu", label: "GPU", tech: "wgpu", hint: "graphics card via Vulkan/Metal", enabled: allowed.has("wgpu") },
+  const browserOk = browserBGSupported();
+  const opts: { v: Hardware; label: string; tech: string; hint: string; enabled: boolean; why?: string }[] = [
+    {
+      v: "browser",
+      label: "Your browser (WebAssembly, CPU)",
+      tech: "flex-wasm",
+      hint: "runs in this tab; no server queue, no credits. A ubiquitin-sized protein takes seconds to about a minute.",
+      enabled: browserOk,
+      why: "this browser lacks Web Workers or WebAssembly",
+    },
+    { v: "auto", label: "DynaLab server — Automatic", tech: "auto", hint: autoHint, enabled: Boolean(caps), why: "server unavailable" },
+    {
+      v: "flex",
+      label: "DynaLab server — CPU",
+      tech: "flex",
+      hint: "multithreaded CPU; fastest for proteins this size",
+      enabled: allowed.has("flex"),
+      why: "server unavailable",
+    },
+    {
+      v: "wgpu",
+      label: "DynaLab server — GPU",
+      tech: "wgpu",
+      hint: "graphics card via Vulkan/Metal",
+      enabled: allowed.has("wgpu"),
+      why: "not enabled on this server",
+    },
   ];
-  // GPU is always listed so the option is discoverable; it is disabled when the server does not allow it.
-  // CPU is listed only when allowed (every server so far allows it).
+  // Server options appear only where the server may compute (local dev); then every one stays listed so it is
+  // discoverable, and unavailable ones are disabled with the reason. The public site shows the browser only.
+  const shown = serverOk ? opts : opts.filter((o) => o.v === "browser");
+  const serverNote = cap.kind === "ok" && cap.caps.server_compute !== false && !cap.caps.available;
   return (
     <fieldset className="radio-set" data-testid="bg-hardware">
       <legend className="ink2">Hardware</legend>
-      {opts
-        .filter((o) => o.enabled || o.v === "wgpu")
-        .map((o) => (
-          <label key={o.v} className={`check ${o.enabled ? "" : "is-disabled"}`}>
-            <input
-              type="radio"
-              name="bg-hardware"
-              value={o.v}
-              checked={value === o.v}
-              disabled={!o.enabled}
-              onChange={() => onChange(o.v)}
-              data-testid={`bg-hw-${o.v}`}
-            />
-            <span>
-              {o.label} <span className="m muted small">({o.tech})</span>
-              <span className="muted small block">{o.enabled ? o.hint : `${o.hint} · not enabled on this server`}</span>
-            </span>
-          </label>
-        ))}
+      {shown.map((o) => (
+        <label key={o.v} className={`check ${o.enabled ? "" : "is-disabled"}`}>
+          <input
+            type="radio"
+            name="bg-hardware"
+            value={o.v}
+            checked={value === o.v}
+            disabled={!o.enabled}
+            onChange={() => onChange(o.v)}
+            data-testid={`bg-hw-${o.v}`}
+          />
+          <span>
+            {o.label} <span className="m muted small">({o.tech})</span>
+            <span className="muted small block">{o.enabled ? o.hint : `${o.hint} · ${o.why}`}</span>
+          </span>
+        </label>
+      ))}
+      {serverNote && (
+        <div className="notice small" role="status" data-testid="bg-unavailable">
+          Server seeding is unavailable here (upside-bg or libupside is missing). Browser seeding still works.{" "}
+          <button type="button" className="link-btn" onClick={onRetry}>
+            Check again
+          </button>
+        </div>
+      )}
       <p className="muted small flush">
-        Training runs in seconds on CPU at this scale; GPU start-up costs outweigh its speed for small proteins.
+        {serverOk
+          ? "Training runs in seconds on CPU at this scale; GPU start-up costs outweigh its speed for small proteins."
+          : "Training, sampling and scoring run in this tab; the server only compiles the energy model (about a second)."}
       </p>
     </fieldset>
   );

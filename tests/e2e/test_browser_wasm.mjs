@@ -9,6 +9,7 @@
  *  5. Download .up and VMD .vtf files cleanly
  *  6. 1-click "Escalate to Cloud" dispatches a job to the FastAPI control plane
  *  7. Boltzmann seeding panel renders (capabilities -> form, or a graceful "unavailable" notice)
+ *  7b. Boltzmann seeding runs in the browser (WebAssembly): "Train on this run" on the WASM run above
  *  8. API developer page renders its key table, quickstart and rate limits (without creating a key)
  *
  * A fresh browser lands on the demo sign-in page (#/login); the test continues as a guest.
@@ -141,6 +142,41 @@ try {
     throw new Error(`Unexpected Cloud Job receipt: ${receiptText}`);
   }
 
+  // 7b) In-browser Boltzmann seeding on the finished WASM run. In-app navigation (no reload): browser runs live in
+  //     the tab's memory. Small settings keep it fast: 64 samples, 5 epochs.
+  await page.getByRole("link", { name: "New run" }).click();
+  await page.getByTestId("seeder-bg").check();
+  await page.getByTestId("bg-start-btn").waitFor({ state: "visible", timeout: 10_000 });
+  await page.getByTestId("bg-tier-tier2").check();
+  if ((await page.getByTestId("bg-hw-browser").isChecked()) !== true) {
+    // The radio sits in the collapsed Advanced section; isChecked() does not need it visible.
+    throw new Error("Expected 'Your browser' to be the default seeding hardware");
+  }
+  const nTemps = ((await page.getByTestId("temps-input").inputValue()) || "").split(",").filter((t) => t.trim()).length || 1;
+  await page.getByTestId("bg-samples").fill("64");
+  await page.locator('[data-testid="bg-advanced"] > summary').click();
+  await page.getByTestId("bg-epochs").fill("5");
+  await page.getByTestId("bg-start-btn").click();
+  await page.waitForFunction(
+    () => /Seeds ready|Failed|Cancelled/.test(document.querySelector('[data-testid="bg-status"]')?.textContent || ""),
+    null,
+    { timeout: 180_000 }
+  );
+  const bgStatus = ((await page.getByTestId("bg-status").textContent()) || "").trim();
+  if (bgStatus !== "Seeds ready") {
+    const why = (await page.getByTestId("bg-run").textContent()) || "";
+    throw new Error(`Browser seeding did not finish: ${bgStatus} · ${why.slice(0, 300)}`);
+  }
+  await page.getByTestId("bg-metrics").waitFor({ state: "visible", timeout: 5_000 });
+  const ranOn = ((await page.getByTestId("bg-ran-on").textContent()) || "").toLowerCase();
+  if (!ranOn.includes("browser")) throw new Error(`Expected 'Ran on' to mention the browser, got: ${ranOn}`);
+  // The page is cross-origin isolated, so the multithreaded trainer (bg/threads/) must have been used.
+  const threadsUsed = await page.getByText(/\d+ threads/).count();
+  if (threadsUsed < 1) throw new Error("Expected the browser trainer to report its thread count (threaded build not used)");
+  const seedRows = await page.locator('[data-testid="bg-seeds-table"] tbody tr').count();
+  if (seedRows !== nTemps) throw new Error(`Expected ${nTemps} seed row(s), one per temperature; got ${seedRows}`);
+  const browserBG = { seeds: seedRows, status: bgStatus };
+
   // 7) Boltzmann seeding panel: available -> start button; otherwise a graceful notice (never a crash)
   await page.goto(`${APP_URL.replace(/\/$/, "")}/#/new`, { waitUntil: "networkidle" });
   // A stored session goes straight to the app (no sign-in page on reload).
@@ -192,6 +228,7 @@ try {
       downloadedVtfBytes: vtfContent.length,
       cloudReceipt: receiptText.trim(),
       bgSeeding: bgState,
+      browserBG,
       apiPage,
       consoleErrors: 0,
       pageErrors: 0,

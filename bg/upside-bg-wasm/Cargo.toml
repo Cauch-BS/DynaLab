@@ -16,12 +16,23 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Pinned to the wasm-bindgen-cli in nixpkgs (the CLI and crate versions must match exactly).
 wasm-bindgen = "=0.2.129"
+# Direct handle on Burn's CPU backend, only to switch its optional kernels on.
+burn-flex = { version = "0.22.1", default-features = false, features = ["std"] }
+
+[features]
+default = ["simd"]
+# WebAssembly SIMD matrix kernels in Burn's CPU backend (gemm/wasm-simd128-enable).
+simd = ["burn-flex/simd"]
+# Multithreading: Burn's rayon thread pool on Web Workers (wasm-bindgen-rayon). Needs a
+# cross-origin-isolated page and a std rebuilt with atomics; see build.sh (dist-threads/).
+threads = ["burn-flex/rayon", "dep:wasm-bindgen-rayon"]
 
 # All three getrandom majors appear in the dependency tree; each needs its browser backend switched on.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+wasm-bindgen-rayon = { version = "1.3.0", features = ["no-bundler"], optional = true }
 
 [profile.release]
 opt-level = 3
