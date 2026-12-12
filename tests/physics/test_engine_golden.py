@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -383,11 +382,7 @@ def test_ubiquitin_perf_regression_gate(
     m = re.search(r"\(([0-9eE.+-]+)\s+us/systems/step", res.stdout)
     assert m is not None, f"Could not parse timing from stdout:\n{res.stdout}"
     us_per_step = float(m.group(1))
-    # 250 us/step is calibrated on a desktop CPU (i7-13700: passes). Shared CI runners are ~1.5x
-    # slower per core, so CI raises the ceiling via DYNALAB_UBQ_PERF_MAX_US; an -Og or non-SIMD
-    # build is several times slower and still trips either limit.
-    limit = float(os.environ.get("DYNALAB_UBQ_PERF_MAX_US", "250"))
-    assert us_per_step < limit, (
-        f"Ubiquitin step latency regression: {us_per_step:.2f} us/step >= {limit:.1f} us/step "
+    assert us_per_step < 250.0, (
+        f"Ubiquitin step latency regression: {us_per_step:.2f} us/step >= 250.0 us/step "
         "(check -O3 -ffast-math and SIMD flags)"
     )
