@@ -21,7 +21,8 @@ browser ──https──▶ Cloudflare (test.cbases.com) ──tunnel──▶ 
 | Path | Purpose |
 |---|---|
 | `deploy/cbases/site.py` | Starlette app: redirect `/`, mount API + Studio, COOP/COEP headers |
-| `deploy/cbases/dynalab-test-site.service` | systemd **user** unit for uvicorn |
+| `deploy/cbases/dynalab-test.nix` | NixOS module: system services for the site and the tunnel |
+| `deploy/cbases/dynalab-test-site.service` | systemd **user** unit for uvicorn (non-NixOS alternative) |
 | `deploy/cbases/dynalab-test-tunnel.service` | systemd user unit for `cloudflared tunnel run --token-file …` |
 | `~/.config/dynalab/test.env` | secrets + settings (mode 600, never committed) |
 | `~/.cloudflared/dynalab-test.token` | tunnel connector token from the Cloudflare dashboard (mode 600) |
@@ -29,16 +30,17 @@ browser ──https──▶ Cloudflare (test.cbases.com) ──tunnel──▶ 
 
 ## Operate
 
+The services are defined as NixOS **system** services (`deploy/cbases/dynalab-test.nix`, installed as `/etc/nixos/services/dynalab-test.nix`). They start at boot and keep running without a login session; no linger needed.
+
 ```bash
 (cd web/studio && npm run build:cbases)                  # -> web/studio/dist-cbases (separate from dev/E2E dist/)
-cp deploy/cbases/*.service ~/.config/systemd/user/ && systemctl --user daemon-reload
-systemctl --user enable --now dynalab-test-site dynalab-test-tunnel
-systemctl --user status dynalab-test-site dynalab-test-tunnel
-journalctl --user -u dynalab-test-site -f
-systemctl --user disable --now dynalab-test-tunnel       # take it offline (site stays local-only)
+sudo systemctl restart dynalab-test-site                 # pick up new code / build
+systemctl status dynalab-test-site dynalab-test-tunnel
+journalctl -u dynalab-test-site -f
+sudo systemctl stop dynalab-test-tunnel                  # take it offline (site stays local-only)
 ```
 
-User services stop at logout unless lingering is enabled (`loginctl enable-linger $USER`, a system setting).
+The `*.service` files here are user-unit equivalents for machines without NixOS; they stop at logout unless lingering is enabled.
 
 ## Cloudflare dashboard
 
