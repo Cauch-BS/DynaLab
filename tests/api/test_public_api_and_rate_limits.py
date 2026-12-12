@@ -169,6 +169,7 @@ def test_bg_and_signup_classes_are_strict(tmp_path: Path) -> None:
 
 def test_route_classification() -> None:
     assert classify("GET", "/v1/jobs/abc") == "read"
+    assert classify("GET", "/v1/jobs/abc/replicas/0/up") == "compute"  # multi-MB download
     assert classify("POST", "/v1/jobs") == "compute"
     assert classify("POST", "/public/v1/jobs") == "compute"
     assert classify("POST", "/v1/jobs/abc/cancel") == "write"

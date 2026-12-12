@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
@@ -104,15 +105,25 @@ def build_public_router(ctx: services.AppContext) -> APIRouter:
     def ledger(job_id: str, p: Principal = Depends(scoped("jobs:read"))) -> list[dict]:
         return services.job_ledger(ctx, p.user_id, job_id)
 
+    @r.get("/jobs/{job_id}/replicas/{index}/up")
+    def replica_up(job_id: str, index: int, p: Principal = Depends(scoped("jobs:read"))) -> FileResponse:
+        """Download one replica's trajectory (.up, HDF5) of a completed job you own."""
+        return services.replica_up_download(ctx, p.user_id, job_id, index)
+
     @r.post("/jobs/{job_id}/cancel", response_model=JobResponse)
     def cancel(job_id: str, p: Principal = Depends(scoped("jobs:write"))) -> JobResponse:
         return services.cancel_job(ctx, p.user_id, job_id)
 
     @r.get("/bg/capabilities", response_model=BGCapabilities)
     def bg_caps(_: Principal = Depends(current_principal)) -> BGCapabilities:
-        return ctx.bg.capabilities()
+        return services.bg_capabilities(ctx)
 
-    @r.post("/bg/runs", response_model=BGRunResponse, status_code=status.HTTP_202_ACCEPTED)
+    @r.post(
+        "/bg/runs",
+        response_model=BGRunResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(lambda: services.require_server_compute(ctx))],
+    )
     def bg_create(req: BGRunRequest, p: Principal = Depends(scoped("bg:write"))) -> BGRunResponse:
         return services.create_bg_run(ctx, p.user_id, req)
 

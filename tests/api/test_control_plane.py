@@ -388,3 +388,61 @@ def test_gcp_cloud_batch_spot_payload_generation() -> None:
     assert inst_policy["machineType"] == "c3-highcpu-16"
     assert inst_policy["provisioningModel"] == "SPOT"
     assert payload["logsPolicy"]["destination"] == "CLOUD_LOGGING"
+
+
+# ---------------------------------------------------------------------------
+# Replica trajectory download (browser Boltzmann seeding trains on server jobs)
+# ---------------------------------------------------------------------------
+def test_replica_trajectory_download_is_owner_only(tmp_path: Path) -> None:
+    client, store, _ = _make_test_env(tmp_path)
+    owner = _create_user(client, "traj-owner@dynalab.io", tier="pro", credits=500)
+    other = _create_user(client, "traj-other@dynalab.io", tier="pro", credits=500)
+    spec = {
+        "name": "traj_dl",
+        "fasta": "GSWTEHKSPDGRTYYYNTETKQSTWEKP",
+        "duration": 1_000.0,
+        "frame_interval": 10.0,
+        "temperatures": [0.85, 0.95],
+        "replica_interval": 10.0,
+        "seed": 3,
+        "use_cached_if_available": False,
+    }
+    job = client.post(
+        "/v1/jobs", headers={"X-User-Id": owner["id"]}, json={"spec": spec, "execution_mode": "cloud_batch"}
+    ).json()
+    url = f"/v1/jobs/{job['id']}/replicas/0/up"
+
+    # Not completed yet -> 409; another user -> 404 (no existence leak); no header -> 401.
+    assert client.get(url, headers={"X-User-Id": owner["id"]}).status_code == 409
+    assert client.get(url, headers={"X-User-Id": other["id"]}).status_code == 404
+    assert client.get(url).status_code == 401
+
+    payloads = [b"\x89HDF\r\n\x1a\n replica-0", b"\x89HDF\r\n\x1a\n replica-1"]
+    keys = []
+    for i, data in enumerate(payloads):
+        local = tmp_path / f"r{i}.up"
+        local.write_bytes(data)
+        key = f"jobs/{job['id']}/replica_{i}.up"
+        store.upload_file(local, key)
+        keys.append(key)
+    rep = client.post(
+        f"/v1/internal/jobs/{job['id']}/report",
+        headers={"X-Worker-Token": WORKER_TOKEN},
+        json={"status": "completed", "elapsed_sim_time": 1_000.0, "settled_vcpu_min": 1, "replica_keys": keys},
+    )
+    assert rep.status_code == 200, rep.text
+
+    for i, data in enumerate(payloads):
+        res = client.get(f"/v1/jobs/{job['id']}/replicas/{i}/up", headers={"X-User-Id": owner["id"]})
+        assert res.status_code == 200 and res.content == data
+        assert res.headers["content-type"] == "application/x-hdf5"
+    assert client.get(f"/v1/jobs/{job['id']}/replicas/2/up", headers={"X-User-Id": owner["id"]}).status_code == 404
+    assert client.get(url, headers={"X-User-Id": other["id"]}).status_code == 404
+
+    # Same download on the public API, with an API key (owner-scoped).
+    def key_for(u):
+        return client.post(f"/v1/users/{u['id']}/api-keys", json={"name": "t"}, headers={"X-User-Id": u["id"]}).json()["api_key"]
+    pub = f"/public/v1/jobs/{job['id']}/replicas/1/up"
+    res = client.get(pub, headers={"Authorization": f"Bearer {key_for(owner)}"})
+    assert res.status_code == 200 and res.content == payloads[1]
+    assert client.get(pub, headers={"Authorization": f"Bearer {key_for(other)}"}).status_code == 404

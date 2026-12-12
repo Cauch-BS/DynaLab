@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import HTTPException
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from sqlalchemy import select
 
 from api.bg_service import (
+    BGCapabilities,
     BGLaunchRequest,
     BGRequestError,
     BGRunRequest,
@@ -42,6 +46,58 @@ class AppContext:
     dispatcher: JobDispatcher
     store_uri: str
     bg: BGRunner
+    # False on the public test site (DYNALAB_SERVER_COMPUTE=0): refuse heavy work here.
+    server_compute: bool = True
+
+
+SERVER_TRAINING_OFF = (
+    "Boltzmann-generator training is disabled on this server; run it in the browser (Studio) "
+    "or with upside-bg on your own machine."
+)
+
+
+def require_server_compute(ctx: AppContext) -> None:
+    """Route dependency: refuse heavy work before the request body is even parsed."""
+    if not ctx.server_compute:
+        raise HTTPException(status_code=403, detail=SERVER_TRAINING_OFF)
+
+
+def bg_capabilities(ctx: AppContext) -> BGCapabilities:
+    caps = ctx.bg.capabilities()
+    if not ctx.server_compute:
+        caps = caps.model_copy(update={"available": False, "backends": [], "server_compute": False})
+    return caps
+
+
+def replica_up_download(ctx: AppContext, user_id: str, job_id: str, index: int) -> FileResponse:
+    """Owner-only download of one replica's trajectory (.up) of a completed job.
+
+    Lets the Studio train its in-browser Boltzmann generator on server/cloud jobs. Light for
+    this host: the stored file is copied to a temp dir and streamed, never parsed.
+    """
+    with ctx.db.session() as session:
+        job = session.get(Job, job_id)
+        if job is None or job.user_id != user_id:
+            raise HTTPException(status_code=404, detail="Job not found")
+        keys = json.loads(job.replica_keys_json or "[]")
+        job_status = job.status
+    if job_status != "completed" or not keys:
+        raise HTTPException(status_code=409, detail="Job has no completed trajectory yet")
+    if not 0 <= index < len(keys):
+        raise HTTPException(status_code=404, detail=f"Replica {index} not found (job has {len(keys)})")
+    td = tempfile.mkdtemp(prefix="dynalab-dl-")
+    local = Path(td) / f"{job_id}_r{index}.up"
+    try:
+        ctx.store.download_file(keys[index], local)
+    except Exception as exc:
+        shutil.rmtree(td, ignore_errors=True)
+        raise HTTPException(status_code=404, detail="Trajectory file is missing from storage") from exc
+    return FileResponse(
+        local,
+        media_type="application/x-hdf5",
+        filename=local.name,
+        background=BackgroundTask(shutil.rmtree, td, ignore_errors=True),
+    )
 
 
 def job_to_response(job: Job) -> JobResponse:
@@ -254,6 +310,8 @@ def _bg_error(exc: BGRequestError) -> HTTPException:
 
 
 def create_bg_run(ctx: AppContext, user_id: str, req: BGRunRequest) -> BGRunResponse:
+    if not ctx.server_compute:
+        raise HTTPException(status_code=403, detail=SERVER_TRAINING_OFF)
     with ctx.db.session() as session:
         user = session.get(User, user_id)
         if user is None:

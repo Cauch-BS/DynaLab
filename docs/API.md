@@ -31,9 +31,10 @@ Send it as `Authorization: Bearer dlk_…`. List keys with `GET /v1/users/{id}/a
 | GET | `/jobs?limit=` | jobs:read | newest first, max 100 |
 | GET | `/jobs/{id}` | jobs:read | owner-scoped (404 otherwise) |
 | GET | `/jobs/{id}/ledger` | jobs:read | reserve / settle / refund entries |
+| GET | `/jobs/{id}/replicas/{i}/up` | jobs:read | trajectory of replica `i` (HDF5 `.up`) of a completed job; 409 until it completes. Rate-limited as compute (files are several MB). The Studio uses the same download (`/v1/...`, session header) to train its in-browser Boltzmann generator on server jobs. |
 | POST | `/jobs/{id}/cancel` | jobs:write | refunds unused reservation |
-| GET | `/bg/capabilities` | any | is upside-bg deployed, which backends |
-| POST | `/bg/runs` | bg:write | 202; see below |
+| GET | `/bg/capabilities` | any | is upside-bg deployed, which backends; `server_compute: false` means this server refuses training |
+| POST | `/bg/runs` | bg:write | 202; see below. 403 when the server refuses training (`DYNALAB_SERVER_COMPUTE=0`, as on the public test site): train in the Studio (browser) or run upside-bg locally |
 | GET | `/bg/runs`, `/bg/runs/{id}` | jobs:read | status, metrics, seeds, energy histogram |
 | POST | `/bg/runs/{id}/launch` | jobs:write | T-REMD job seeded with the BG seeds; optional `max_vcpu_min` makes the server refuse (402) before reserving |
 

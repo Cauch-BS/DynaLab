@@ -95,6 +95,9 @@ def classify(method: str, path: str) -> Optional[str]:
     if any(path.startswith(p) for p in EXEMPT_PREFIXES):
         return None
     if method in ("GET", "HEAD", "OPTIONS"):
+        # Trajectory downloads are several MB each: budget them like compute, not like reads.
+        if "/replicas/" in path and path.endswith("/up"):
+            return "compute"
         return "read"
     if path.endswith("/bg/runs"):
         return "bg"

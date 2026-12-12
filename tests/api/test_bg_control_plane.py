@@ -227,10 +227,16 @@ def test_server_compute_off_refuses_training_only(tmp_path: Path) -> None:
     uid = client.post("/v1/users", json={"email": "nc@example.com"}).json()["id"]
     res = client.post(
         "/v1/bg/runs",
-        json={"mode": "tier2", "source_job_ids": ["job_x"], "n_samples": 64},
+        json={"mode": "tier2", "source_job_id": "job_x", "n_samples": 64},
         headers={"X-User-Id": uid},
     )
     assert res.status_code == 403 and "browser" in res.json()["detail"]
+    # The public API (API keys, MCP) obeys the same switch.
+    key = client.post(f"/v1/users/{uid}/api-keys", json={"name": "t"}, headers={"X-User-Id": uid}).json()["api_key"]
+    auth = {"Authorization": f"Bearer {key}"}
+    assert client.get("/public/v1/bg/capabilities", headers=auth).json()["server_compute"] is False
+    pub = client.post("/public/v1/bg/runs", json={"mode": "tier2", "source_job_id": "job_x", "n_samples": 64}, headers=auth)
+    assert pub.status_code == 403, pub.text
     # Light routes are not behind the switch.
     assert client.post("/v1/tools/compile-up", json={}).status_code != 403
     assert client.get("/v1/bg/runs", headers={"X-User-Id": uid}).status_code == 200

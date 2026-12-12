@@ -11,6 +11,7 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -95,17 +96,10 @@ def create_app(
     upload_signing_secret = os.environ.get("BYOC_UPLOAD_SECRET", f"byoc-{worker_token}")
 
     # DYNALAB_SERVER_COMPUTE=0: refuse heavy work on this host (Boltzmann-generator training, which
-    # the Studio runs in the user's browser instead). Light tools (config compile, trajectory parse,
-    # result upload; about 1 s each) stay available.
+    # the Studio runs in the user's browser instead), on both the Studio and the public API.
+    # Light tools (config compile, trajectory parse, result upload; about 1 s each) stay available.
     if server_compute is None:
         server_compute = os.environ.get("DYNALAB_SERVER_COMPUTE", "1").strip().lower() not in {"0", "false", "no", "off"}
-
-    def _require_server_compute() -> None:
-        if not server_compute:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Boltzmann-generator training is disabled on this server; run it in the browser (Studio) or with upside-bg on your own machine.",
-            )
 
     app = FastAPI(title="DynaLab Control Plane API", version="0.1.0")
     app.add_middleware(
@@ -125,6 +119,7 @@ def create_app(
         dispatcher=job_dispatcher,
         store_uri=store_uri,
         bg=bg_runner or BGRunner(db=db, store=artifact_store),
+        server_compute=server_compute,
     )
     app.state.ctx = ctx
     is_public = public_mode if public_mode is not None else os.environ.get("DYNALAB_PUBLIC_MODE") == "1"
@@ -329,6 +324,15 @@ def create_app(
     ) -> list[dict]:
         return services.job_ledger(ctx, _require_user_header(x_user_id), job_id)
 
+    @app.get("/v1/jobs/{job_id}/replicas/{index}/up")
+    def download_replica_up(
+        job_id: str,
+        index: int,
+        x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
+    ) -> FileResponse:
+        """Owner-only .up of one replica of a completed job (browser Boltzmann training source)."""
+        return services.replica_up_download(ctx, _require_user_header(x_user_id), job_id, index)
+
     @app.post("/v1/jobs/{job_id}/cancel", response_model=JobResponse)
     def cancel_job(
         job_id: str,
@@ -339,16 +343,13 @@ def create_app(
     # --- upside-bg Boltzmann-generator seeding (M6 -> control plane)
     @app.get("/v1/bg/capabilities", response_model=BGCapabilities)
     def bg_capabilities() -> BGCapabilities:
-        caps = ctx.bg.capabilities()
-        if not server_compute:
-            caps = caps.model_copy(update={"available": False, "backends": [], "server_compute": False})
-        return caps
+        return services.bg_capabilities(ctx)
 
     @app.post(
         "/v1/bg/runs",
         response_model=BGRunResponse,
         status_code=status.HTTP_202_ACCEPTED,
-        dependencies=[Depends(_require_server_compute)],
+        dependencies=[Depends(lambda: services.require_server_compute(ctx))],
     )
     def create_bg_run(
         req: BGRunRequest,
