@@ -33,7 +33,7 @@ jobs:
 
       - name: Run M0 Golden Physics, Pulling, Perf, and upside_torch tests (Tests #2, #3, #5, #7, #10)
         run: |
-          uv run \
+          uv run --no-project \
             --extra-index-url https://download.pytorch.org/whl/cpu \
             --with numpy --with scipy --with tables --with prody --with pytest --with torch \
             pytest -v tests/bg/test_upside_torch.py tests/physics
@@ -71,7 +71,7 @@ jobs:
 
       - name: Run M1 WASM SIMD128 parity, deriv agreement, and perf gates (Tests #1-WASM, #2-WASM, #4, #10-WASM)
         run: |
-          uv run \
+          uv run --no-project \
             --extra-index-url https://download.pytorch.org/whl/cpu \
             --with numpy --with scipy --with tables --with prody --with pytest --with torch \
             pytest -v -s tests/wasm/test_wasm_parity.py
@@ -99,7 +99,7 @@ jobs:
 
       - name: Run M2 Hashing, Checkpoint Continuity, and SIGTERM Spot Recovery Gates (Tests #6, #8, #9)
         run: |
-          uv run \
+          uv run --no-project \
             --with numpy --with scipy --with tables --with prody --with pydantic --with hypothesis --with pytest \
             pytest -v -s tests/worker/
 
@@ -114,14 +114,14 @@ jobs:
 
       - name: Run M3 Stripe Idempotency, Credit Concurrency, Cache & Quota Gates (Tests #11-#14) + Public API / Rate Limits (Test #19)
         run: |
-          uv run \
+          uv run --no-project \
             --with fastapi --with sqlalchemy --with httpx --with python-multipart --with pydantic --with numpy \
             --with scipy --with tables --with prody --with pytest \
             pytest -v tests/api/test_control_plane.py tests/api/test_public_api_and_rate_limits.py
 
       - name: Run DynaLab MCP server gate (Test #21)
         run: |
-          uv run \
+          uv run --no-project \
             --with fastapi --with sqlalchemy --with httpx --with python-multipart --with pydantic --with numpy \
             --with scipy --with tables --with prody --with pytest --with mcp \
             pytest -v tests/mcp/
@@ -179,7 +179,7 @@ jobs:
 
       - name: Run M5 BYOC Bundle Roundtrip and Precomputed Atlas Seeding Gate (Test #16)
         run: |
-          uv run \
+          uv run --no-project \
             --with fastapi --with sqlalchemy --with httpx --with python-multipart \
             --with numpy --with scipy --with tables --with prody --with pydantic --with pytest \
             pytest -v tests/e2e/test_byoc_roundtrip.py
@@ -218,7 +218,7 @@ jobs:
         env:
           DYNALAB_BG_BACKEND: flex
         run: |
-          uv run \
+          uv run --no-project \
             --extra-index-url https://download.pytorch.org/whl/cpu \
             --with numpy --with scipy --with tables --with prody --with pydantic --with pytest --with torch \
             pytest -v -s tests/bg/test_rust_burn_bg_ubq.py
@@ -227,7 +227,7 @@ jobs:
         env:
           DYNALAB_BG_BACKEND: flex
         run: |
-          uv run \
+          uv run --no-project \
             --with fastapi --with sqlalchemy --with httpx --with python-multipart --with pydantic --with numpy \
             --with scipy --with tables --with prody --with pytest \
             pytest -v -s tests/api/test_bg_control_plane.py

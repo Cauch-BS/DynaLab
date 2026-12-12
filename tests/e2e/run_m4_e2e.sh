@@ -48,7 +48,7 @@ DATABASE_URL="sqlite:///$TMP_DB" \
 ARTIFACT_STORE_URI="file://$TMP_STORE" \
 GCP_BATCH_DRY_RUN="true" \
 PYTHONPATH="$REPO_ROOT:$REPO_ROOT/py" \
-setsid uv run \
+setsid uv run --no-project \
   --with fastapi --with uvicorn --with sqlalchemy --with python-multipart \
   --with numpy --with scipy --with tables --with prody --with pydantic \
   uvicorn api.main:app --host 127.0.0.1 --port 8011 >"$LOG_DIR/api.log" 2>&1 &
