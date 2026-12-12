@@ -6,13 +6,19 @@ import { RunsView } from "./views/RunsView";
 import { AtlasView } from "./views/AtlasView";
 import { BillingView } from "./views/BillingView";
 import { LoginView } from "./views/LoginView";
-import { compileUp, extractTrajectory } from "./lib/serverTools";
+import { compileUp, compileUpAll, extractTrajectory } from "./lib/serverTools";
+import { upsideThreadCount } from "./lib/threads";
 import { ApiView } from "./views/ApiView";
 import { RateLimitNotice } from "./components/ui";
 import { ApiError, errorText, getJson, request, triggerDownload } from "./lib/api";
 import { DEFAULT_DRAFT, buildJobSpec, draftFromSpec } from "./lib/spec";
-import type { ByocTarget, Draft, JobResponse, JobSpec, LocalRun, RunEvent } from "./lib/types";
-import type { ProgressSample } from "./workers/upsideWorker";
+import type { ByocTarget, Draft, JobResponse, JobSpec, LocalReplica, LocalRun, RunEvent } from "./lib/types";
+import type { ProgressSample, WasmRunPayload, WasmRunResult } from "./workers/upsideWorker";
+
+/** Simulation time units per hour, e.g. 1.2e4 → "12,000". */
+function fmtRate(v: number): string {
+  return v >= 100 ? Math.round(v).toLocaleString("en-US") : v.toPrecision(3);
+}
 
 export type Route =
   | { page: "new" }
@@ -173,9 +179,21 @@ export interface AppApi {
   refreshJob: (id: string) => Promise<JobResponse | null>;
   refreshCredits: () => Promise<void>;
   forkSpec: (spec: JobSpec) => void;
-  downloadUp: (run: LocalRun) => void;
-  downloadVtf: (run: LocalRun) => void;
+  /** Replica index defaults to R0; multi-replica runs name files <name>_R<i>. */
+  downloadUp: (run: LocalRun, replica?: number) => void;
+  downloadVtf: (run: LocalRun, replica?: number) => void;
+  /** Extract replica `i`'s trajectory for the viewer (no-op if loaded or loading). */
+  loadReplicaTraj: (runId: string, replica: number) => void;
   saveToServer: (run: LocalRun) => Promise<JobResponse>;
+}
+
+/** The dynamics flags worker/runner.py passes to native upside, so browser runs match server runs. */
+function upsideDynamicsArgs(spec: JobSpec): string[] {
+  const x = spec as JobSpec & { time_step?: number; monte_carlo_interval?: number; disable_recentering?: boolean };
+  const args = ["--time-step", String(x.time_step ?? 0.009)];
+  if (x.disable_recentering || spec.pulling) args.push("--disable-recentering");
+  if ((x.monte_carlo_interval ?? 0) > 0) args.push("--monte-carlo-interval", String(x.monte_carlo_interval));
+  return args;
 }
 
 export default function App() {
@@ -189,6 +207,8 @@ export default function App() {
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [draft, setDraft] = useState<Draft>(DEFAULT_DRAFT);
   const [localRuns, setLocalRuns] = useState<Record<string, LocalRun>>({});
+  const localRunsRef = useRef(localRuns);
+  localRunsRef.current = localRuns;
   const [jobs, setJobs] = useState<Record<string, JobResponse>>({});
   const [jobSpecs, setJobSpecs] = useState<Record<string, JobSpec>>(loadSpecs);
   const workers = useRef<Record<string, Worker>>({});
@@ -406,54 +426,65 @@ export default function App() {
 
       (async () => {
         try {
-          // Browser WASM runs a single replica at the first temperature.
-          const wasmSpec: JobSpec = { ...spec, temperatures: [spec.temperatures[0]], replica_interval: 0 };
-          // Boltzmann seeds come one per replica; the single browser replica starts from R0's seed.
-          if (spec.initial_structures && spec.initial_structures.length > 1) wasmSpec.initial_structures = [spec.initial_structures[0]];
-          const { upBytes: upBuf, jobHash } = await compileUp(wasmSpec);
+          // Every replica runs in the browser: T-REMD replicas in parallel on pthreads, one per thread.
+          const temps = spec.temperatures;
+          const n = temps.length;
+          const seeds = spec.initial_structures?.length ?? 0;
+          let upBytesList: Uint8Array[];
+          let jobHash: string;
+          if (n > 1 && seeds === n) {
+            // One starting structure per replica (Boltzmann seeds): each replica gets its own .up.
+            ({ upBytesList, jobHash } = await compileUpAll(spec));
+          } else {
+            // Unseeded (or single-seed) replicas are identical inputs; the temperature is a run argument.
+            const c = await compileUp(spec);
+            upBytesList = Array.from({ length: n }, (_, i) => (i === 0 ? c.upBytes : c.upBytes.slice()));
+            jobHash = c.jobHash;
+          }
+          if (upBytesList.length !== n) throw new Error(`compile-up returned ${upBytesList.length} replica files for ${n} temperatures`);
           if (stopped.current.has(id)) return;
+          const threads = upsideThreadCount(n);
           patchRun(id, {
             jobHash,
+            threads,
             status: "running",
-            statusMsg: "Running Upside WASM SIMD128 in Web Worker...",
+            statusMsg:
+              n > 1
+                ? `Running ${n} replicas in parallel · ${threads} ${threads === 1 ? "thread" : "threads"}`
+                : `Running Upside WASM in a Web Worker · ${threads} ${threads === 1 ? "thread" : "threads"}`,
           });
-          logEvent(id, `Compiled .up · ${(upBuf.byteLength / 1024 / 1024).toFixed(2)} MB${jobHash ? ` · hash ${jobHash.slice(0, 12)}…` : ""}`);
+          const mb = upBytesList.reduce((a, u) => a + u.byteLength, 0) / 1024 / 1024;
+          logEvent(id, `Compiled ${n} .up ${n === 1 ? "file" : "files"} · ${mb.toFixed(2)} MB${jobHash ? ` · hash ${jobHash.slice(0, 12)}…` : ""}`);
 
           const worker = new Worker(new URL("./workers/upsideWorker.ts", import.meta.url), { type: "module" });
           workers.current[id] = worker;
-          logEvent(id, `Worker started · T ${wasmSpec.temperatures[0]} · seed ${spec.seed}`);
+          logEvent(
+            id,
+            n > 1
+              ? `Worker started · T-REMD ${n} replicas (T ${temps.join(", ")})${spec.replica_interval > 0 ? ` · swaps every ${spec.replica_interval} τ` : " · no exchange"} · ${threads} threads · seed ${spec.seed}`
+              : `Worker started · T ${temps[0]} · ${threads} ${threads === 1 ? "thread" : "threads"} · seed ${spec.seed}`
+          );
 
-          const result = await new Promise<{
-            exitCode: number;
-            stdout: string;
-            stderr: string;
-            usPerStep: number | null;
-            timeUnitsPerHour: number | null;
-            outputUpBytes: Uint8Array;
-          }>((resolve, reject) => {
+          const payload: WasmRunPayload = {
+            upBytesList,
+            temperatures: temps,
+            duration: spec.duration,
+            frameInterval: spec.frame_interval,
+            replicaInterval: n > 1 ? spec.replica_interval : 0,
+            seed: spec.seed,
+            threads,
+            extraArgs: upsideDynamicsArgs(spec),
+          };
+          const result = await new Promise<WasmRunResult>((resolve, reject) => {
             worker.onmessage = (ev: MessageEvent) => {
               if (ev.data.type === "progress") {
-                const s: ProgressSample = ev.data.sample;
-                patchRun(id, (r) => ({ samples: [...r.samples, s] }));
+                const smp: ProgressSample = ev.data.sample;
+                patchRun(id, (r) => ({ samples: [...r.samples, smp] }));
               } else if (ev.data.type === "done") resolve(ev.data.result);
               else if (ev.data.type === "error") reject(new Error(ev.data.message));
             };
             worker.onerror = (err) => reject(new Error(err.message || "Worker error"));
-            const extraArgs = spec.pulling ? ["--disable-recentering"] : [];
-            worker.postMessage(
-              {
-                type: "run",
-                payload: {
-                  upBytes: upBuf,
-                  duration: spec.duration,
-                  frameInterval: spec.frame_interval,
-                  temperature: wasmSpec.temperatures[0],
-                  seed: spec.seed,
-                  extraArgs,
-                },
-              },
-              [upBuf.buffer]
-            );
+            worker.postMessage({ type: "run", payload }, upBytesList.map((u) => u.buffer as ArrayBuffer));
           });
           worker.terminate();
           delete workers.current[id];
@@ -461,23 +492,55 @@ export default function App() {
           if (result.exitCode !== 0) {
             throw new Error(`upside.wasm exited with code ${result.exitCode}: ${result.stderr}`);
           }
-          const perf = result.usPerStep ? `${result.usPerStep.toFixed(1)} µs/step` : "";
+          const perf = [
+            result.timeUnitsPerHour ? `${fmtRate(result.timeUnitsPerHour)} τ/h` : "",
+            result.usPerStep ? `${result.usPerStep.toFixed(1)} µs/step` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          const replicas: LocalReplica[] = result.outputUpBytesList.map((u, i) => ({
+            temperature: temps[i],
+            upBytes: u,
+            frames: result.framesPerReplica[i] ?? 0,
+            traj: null,
+            trajState: "idle",
+          }));
           patchRun(id, {
-            upBytes: result.outputUpBytes,
+            upBytes: result.outputUpBytesList[0],
+            replicas,
             usPerStep: result.usPerStep,
+            timeUnitsPerHour: result.timeUnitsPerHour,
+            wallSeconds: result.wallSeconds,
+            threads: result.threads,
+            swaps: result.swaps,
             perf,
             status: "extracting",
             statusMsg: "Extracting 3D trajectory & VMD .vtf...",
           });
-          logEvent(id, `WASM finished${perf ? ` · ${perf}` : ""}`);
+          logEvent(
+            id,
+            `WASM finished in ${result.wallSeconds.toFixed(1)} s on ${result.threads} ${result.threads === 1 ? "thread" : "threads"}${perf ? ` · ${perf}` : ""}${
+              n > 1 ? ` · frames per replica ${result.framesPerReplica.join(", ")}` : ""
+            }`
+          );
+          if (result.swaps.length)
+            logEvent(
+              id,
+              `Swap acceptance ${result.swaps.map((w) => `R${w.pair}↔R${w.pair + 1} ${w.attempted ? Math.round((100 * w.accepted) / w.attempted) : 0} %`).join(" · ")}`
+            );
 
-          const traj = await extractTrajectory(result.outputUpBytes);
-          patchRun(id, {
+          // R0 now; other replicas are extracted when first viewed (each extraction is a server call).
+          const traj = await extractTrajectory(result.outputUpBytesList[0]);
+          patchRun(id, (r) => ({
             traj,
+            replicas: r.replicas?.map((rep, i) => (i === 0 ? { ...rep, traj } : rep)),
             status: "completed",
-            statusMsg: `WASM complete (${traj.n_frames} frames, ${traj.n_residues} residues)`,
-          });
-          logEvent(id, `Loaded ${traj.n_frames} frames (${traj.n_residues} residues) · VTF export ${traj.vtf ? "ready" : "unavailable"}`);
+            statusMsg:
+              n > 1
+                ? `WASM complete (${n} replicas, ${traj.n_frames} frames)`
+                : `WASM complete (${traj.n_frames} frames, ${traj.n_residues} residues)`,
+          }));
+          logEvent(id, `Loaded R0 · ${traj.n_frames} frames (${traj.n_residues} residues) · VTF export ${traj.vtf ? "ready" : "unavailable"}`);
         } catch (err) {
           if (stopped.current.has(id)) return;
           workers.current[id]?.terminate();
@@ -572,21 +635,49 @@ export default function App() {
     [draft.pdbFilename, navigate]
   );
 
-  const downloadUp = useCallback((run: LocalRun) => {
-    if (run.upBytes)
-      triggerDownload(new Blob([run.upBytes.slice()], { type: "application/octet-stream" }), `${run.spec.name}.up`);
+  const replicaFileName = (run: LocalRun, i: number, ext: string) =>
+    (run.replicas?.length ?? 1) > 1 ? `${run.spec.name}_R${i}.${ext}` : `${run.spec.name}.${ext}`;
+  const downloadUp = useCallback((run: LocalRun, replica = 0) => {
+    const bytes = run.replicas?.[replica]?.upBytes ?? (replica === 0 ? run.upBytes : null);
+    if (bytes) triggerDownload(new Blob([bytes.slice()], { type: "application/octet-stream" }), replicaFileName(run, replica, "up"));
   }, []);
-  const downloadVtf = useCallback((run: LocalRun) => {
-    if (run.traj?.vtf) triggerDownload(new Blob([run.traj.vtf], { type: "text/plain" }), `${run.spec.name}.vtf`);
+  const downloadVtf = useCallback((run: LocalRun, replica = 0) => {
+    const traj = run.replicas?.[replica]?.traj ?? (replica === 0 ? run.traj : null);
+    if (traj?.vtf) triggerDownload(new Blob([traj.vtf], { type: "text/plain" }), replicaFileName(run, replica, "vtf"));
   }, []);
+
+  const loadReplicaTraj = useCallback(
+    (runId: string, replica: number) => {
+      const run = localRunsRef.current[runId];
+      const rep = run?.replicas?.[replica];
+      if (!run || !rep || rep.traj || rep.trajState === "loading") return;
+      const setRep = (patch: Partial<LocalReplica>) =>
+        patchRun(runId, (r) => ({ replicas: r.replicas?.map((x, i) => (i === replica ? { ...x, ...patch } : x)) }));
+      setRep({ trajState: "loading" });
+      extractTrajectory(rep.upBytes)
+        .then((traj) => {
+          setRep({ traj, trajState: "idle" });
+          logEvent(runId, `Loaded R${replica} · ${traj.n_frames} frames`);
+        })
+        .catch((err) => {
+          setRep({ trajState: "failed" });
+          logEvent(runId, `Could not extract R${replica}: ${errorText(err)}`, true);
+        });
+    },
+    [patchRun, logEvent]
+  );
 
   /** Register the browser run as a BYOC job and upload its .up, so the server holds a completed run. */
   const saveToServer = useCallback(
     async (run: LocalRun) => {
       if (!userId) throw new Error("Control plane unavailable: no user session.");
       if (!run.upBytes) throw new Error("This run has no .up output yet.");
-      // Register exactly what was simulated: the first temperature, no exchange.
-      const simSpec: JobSpec = { ...run.spec, temperatures: [run.spec.temperatures[0]], replica_interval: 0 };
+      // Register exactly what was simulated: every replica of the spec (older single-replica runs: R0 only).
+      const ups = run.replicas?.map((r) => r.upBytes) ?? [run.upBytes];
+      const simSpec: JobSpec =
+        ups.length === run.spec.temperatures.length
+          ? run.spec
+          : { ...run.spec, temperatures: [run.spec.temperatures[0]], replica_interval: 0 };
       const job = await getJson<JobResponse>("/v1/jobs", { userId, json: { spec: simSpec, execution_mode: "byoc" } });
       let saved = job;
       if (job.status !== "completed") {
@@ -594,12 +685,14 @@ export default function App() {
           `/v1/jobs/${encodeURIComponent(job.id)}/export-byoc?target=podman`,
           { userId, method: "POST" }
         );
-        const fd = new FormData();
-        fd.append("file", new Blob([run.upBytes.slice()], { type: "application/octet-stream" }), "replica_0.up");
-        saved = await getJson<JobResponse>(`/v1/jobs/${encodeURIComponent(job.id)}/upload-byoc?replica_index=0`, {
-          body: fd,
-          headers: { "X-Upload-Token": bundle.upload_token },
-        });
+        for (let i = 0; i < ups.length; i++) {
+          const fd = new FormData();
+          fd.append("file", new Blob([ups[i].slice()], { type: "application/octet-stream" }), `replica_${i}.up`);
+          saved = await getJson<JobResponse>(`/v1/jobs/${encodeURIComponent(job.id)}/upload-byoc?replica_index=${i}`, {
+            body: fd,
+            headers: { "X-Upload-Token": bundle.upload_token },
+          });
+        }
       }
       registerJob(saved, simSpec);
       patchRun(run.id, { savedJob: saved });
@@ -639,6 +732,7 @@ export default function App() {
     forkSpec,
     downloadUp,
     downloadVtf,
+    loadReplicaTraj,
     saveToServer,
   };
 

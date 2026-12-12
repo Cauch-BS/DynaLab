@@ -484,3 +484,57 @@ def test_compile_up_all_replicas_carries_per_replica_seeds(tmp_path: Path) -> No
     np.testing.assert_allclose(pos(r0), np.asarray(seeds[0], dtype=np.float32), atol=1e-5)
     np.testing.assert_allclose(pos(r1), np.asarray(seeds[1], dtype=np.float32), atol=1e-5)
     assert client.post("/v1/tools/compile-up?replicas=some", json=base).status_code == 422
+
+
+def _fake_up(path: Path, n_frames: int = 3, n_atom: int = 6, t_end: float = 20.0) -> bytes:
+    """Smallest .up that passes stitch_trajectory (an /output group with time/pos/potential/kinetic)."""
+    import numpy as np
+    import tables as tb
+
+    with tb.open_file(str(path), "w") as h5:
+        out = h5.create_group("/", "output")
+        h5.create_array(out, "time", np.linspace(0.0, t_end, n_frames).astype("f4"))
+        h5.create_array(out, "pos", np.zeros((n_frames, 1, n_atom, 3), dtype="f4"))
+        h5.create_array(out, "potential", np.zeros((n_frames, 1), dtype="f4"))
+        h5.create_array(out, "kinetic", np.zeros((n_frames, 1), dtype="f4"))
+    return path.read_bytes()
+
+
+def test_byoc_upload_replaces_cached_keys_in_replica_order(tmp_path: Path) -> None:
+    """A job born from a cache hit gets its own uploads only, one slot per replica, in index order."""
+    from api.byoc import create_upload_token
+
+    client, _, _ = _make_test_env(tmp_path)
+    user = _create_user(client, "byoc-keys@dynalab.io", tier="pro", credits=500)
+    spec = {
+        "name": "byoc_keys",
+        "fasta": "GSWTEHKSPDGRTYYYNTETKQSTWEKP",
+        "duration": 100.0,
+        "frame_interval": 10.0,
+        "temperatures": [0.85, 0.95],
+        "replica_interval": 10.0,
+        "seed": 11,
+        "use_cached_if_available": True,
+    }
+    first = client.post("/v1/jobs", headers={"X-User-Id": user["id"]}, json={"spec": spec, "execution_mode": "cloud_batch"}).json()
+    cached_keys = [f"jobs/{first['id']}/replica_0.up", f"jobs/{first['id']}/replica_1.up"]
+    rep = client.post(
+        f"/v1/internal/jobs/{first['id']}/report",
+        headers={"X-Worker-Token": WORKER_TOKEN},
+        json={"status": "completed", "elapsed_sim_time": 100.0, "settled_vcpu_min": 1, "replica_keys": cached_keys},
+    )
+    assert rep.status_code == 200
+
+    hit = client.post("/v1/jobs", headers={"X-User-Id": user["id"]}, json={"spec": spec, "execution_mode": "byoc"}).json()
+    assert hit["cache_hit"] is True and hit["replica_keys"] == cached_keys
+
+    token = create_upload_token(hit["id"], f"byoc-{WORKER_TOKEN}")
+    up = _fake_up(tmp_path / "r.up")
+    url = f"/v1/jobs/{hit['id']}/upload-byoc"
+    for idx in (1, 0):  # out of order on purpose
+        r = client.post(f"{url}?replica_index={idx}", headers={"X-Upload-Token": token}, files={"file": ("r.up", up)})
+        assert r.status_code == 200, r.text
+    keys = client.get(f"/v1/jobs/{hit['id']}").json()["replica_keys"]
+    assert keys == [f"jobs/{hit['id']}/replica_0.up", f"jobs/{hit['id']}/replica_1.up"]
+    bad = client.post(f"{url}?replica_index=2", headers={"X-Upload-Token": token}, files={"file": ("r.up", up)})
+    assert bad.status_code == 422

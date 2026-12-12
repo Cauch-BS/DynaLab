@@ -199,6 +199,7 @@ export const TrajectoryPlots: React.FC<TrajectoryPlotsProps> = ({
               type="button"
               className="rep-pill"
               aria-pressed={i === selected}
+              data-testid={`rep-pill-${i}`}
               onClick={() => onSelect(i)}
               style={{ ["--dot" as string]: r.color }}
             >

@@ -1,4 +1,4 @@
-import type { ProgressSample } from "../workers/upsideWorker";
+import type { ProgressSample, SwapStat } from "../workers/upsideWorker";
 
 export type SimMode = "constant_t" | "remd" | "restraints" | "pulling";
 export type Seeder = "none" | "upside_bg";
@@ -118,6 +118,25 @@ export interface LocalRun {
   cloudJob: JobResponse | null;
   /** Server-side BYOC job holding this run's .up (completed; usable as BG training data). */
   savedJob: JobResponse | null;
+  /**
+   * Every simulated replica (R0 = temperatures[0]); `upBytes`/`traj` above mirror R0. A replica's trajectory is
+   * extracted when it is first viewed. Absent while compiling.
+   */
+  replicas?: LocalReplica[];
+  /** Engine threads used, and the wall time of the simulation itself. */
+  threads?: number;
+  wallSeconds?: number;
+  timeUnitsPerHour?: number | null;
+  /** Neighbour swap counts (T-REMD only). */
+  swaps?: SwapStat[];
+}
+
+export interface LocalReplica {
+  temperature: number;
+  upBytes: Uint8Array;
+  frames: number;
+  traj: Trajectory | null;
+  trajState: "idle" | "loading" | "failed";
 }
 
 // ---- Boltzmann generator (upside-bg) ----

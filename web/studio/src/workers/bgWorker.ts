@@ -9,13 +9,16 @@
  *   → reweight_select (importance weights, ESS, one seed per replica temperature)
  * Timings come from performance.now(); the wasm modules have no clock.
  */
-import { MAX_TRAIN_FRAMES, dropBurnIn, energyHistogram, subsample, toNested } from "../lib/bgPrep";
+import { MAX_TRAIN_FRAMES, energyHistogram, sourceFrames, toNested } from "../lib/bgPrep";
+import { AA3 } from "../lib/geometry";
 import { wasmThreadCount } from "../lib/threads";
 
 export interface BGSourceRun {
   label: string;
+  /** One-letter sequence; empty = read it from the first replica's input/sequence. */
   fasta: string;
-  upBytes: Uint8Array;
+  /** One .up per replica, in replica-index order. */
+  upBytesList: Uint8Array[];
 }
 
 export interface BGWorkerRequest {
@@ -73,11 +76,24 @@ interface ReweightOut {
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as DedicatedWorkerGlobalScope).postMessage(msg, transfer);
 const phase = (p: BGPhase, detail = "", done?: number, total?: number) => post({ type: "phase", phase: p, detail, done, total });
 
-/** stitch_trajectory: output_previous_0…, then output; frame 0 of each continuation duplicates the last state. */
-async function readBackbone(up: Uint8Array): Promise<Float32Array[]> {
+async function openUp(up: Uint8Array) {
   const hdf5 = await import("jsfive");
   const buf = up.buffer.slice(up.byteOffset, up.byteOffset + up.byteLength);
-  const f = new hdf5.File(buf as ArrayBuffer, "run.up");
+  return new hdf5.File(buf as ArrayBuffer, "run.up");
+}
+
+/** One-letter sequence from a .up's input/sequence (three-letter residue names). */
+async function readSequence(up: Uint8Array): Promise<string> {
+  const f = await openUp(up);
+  const ds = f.get("input/sequence");
+  if (!ds) throw new Error("The job's .up file has no input/sequence");
+  const names = Array.from(ds.value as ArrayLike<unknown>, (v) => String(v).trim().toUpperCase());
+  return names.map((n) => AA3[n] ?? "X").join("");
+}
+
+/** stitch_trajectory: output_previous_0…, then output; frame 0 of each continuation duplicates the last state. */
+async function readBackbone(up: Uint8Array): Promise<Float32Array[]> {
+  const f = await openUp(up);
   const groups: string[] = [];
   for (let i = 0; f.keys.includes(`output_previous_${i}`); i++) groups.push(`output_previous_${i}`);
   if (f.keys.includes("output")) groups.push("output");
@@ -135,17 +151,31 @@ self.onmessage = async (event: MessageEvent<{ type: "run"; payload: BGWorkerRequ
     phase("reading", `${req.sources.length} run${req.sources.length > 1 ? "s" : ""}`);
     let nTrainFrames = 0;
     const input: Record<string, unknown> = { n_samples: req.nSamples, epochs: req.epochs, seed: req.seed };
+    // Every replica of a source: stitch slices, drop 10% burn-in each, concatenate in index order, subsample.
+    const readSource = async (s: BGSourceRun, max: number) => {
+      const replicas: Float32Array[][] = [];
+      for (const up of s.upBytesList) replicas.push(await readBackbone(up));
+      return sourceFrames(replicas, max);
+    };
     if (req.tier === "tier2") {
-      const frames = subsample(dropBurnIn(await readBackbone(req.sources[0].upBytes)), MAX_TRAIN_FRAMES);
+      const src = req.sources[0];
+      if (!src.fasta) {
+        // A job submitted elsewhere: its sequence is known only from the downloaded .up.
+        const seq = await readSequence(src.upBytesList[0]);
+        if (seq !== req.targetFasta)
+          throw new Error(`Job ${src.label} is a different protein (${seq.length} residues) from this run (${req.targetFasta.length}). Use Transfer instead.`);
+      }
+      const frames = await readSource(src, MAX_TRAIN_FRAMES);
       nTrainFrames = frames.length;
       Object.assign(input, { mode: "tier2", traj_coords: frames.map(toNested) });
     } else {
       const perRun = Math.floor(MAX_TRAIN_FRAMES / Math.max(1, req.sources.length));
       const proteins = [];
       for (const s of req.sources) {
-        const frames = subsample(dropBurnIn(await readBackbone(s.upBytes)), perRun);
+        const frames = await readSource(s, perRun);
         nTrainFrames += frames.length;
-        proteins.push({ fasta: s.fasta, traj_coords: frames.map(toNested) });
+        const fasta = s.fasta || (await readSequence(s.upBytesList[0]));
+        proteins.push({ fasta, traj_coords: frames.map(toNested) });
       }
       // The server does not pass target_template_coords (idealized template for the target).
       Object.assign(input, { mode: "tier3", train_proteins: proteins, target_fasta: req.targetFasta });

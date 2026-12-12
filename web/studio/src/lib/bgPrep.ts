@@ -37,6 +37,21 @@ export function dropBurnIn<T>(frames: T[]): T[] {
   return frames.slice(Math.floor(BURN_IN_FRACTION * frames.length));
 }
 
+/**
+ * BGRunner._job_frames: for each replica in index order, drop its first int(0.1 * T) frames, then concatenate.
+ * Browser runs and server jobs alike pass every replica (a single-replica run is just its own burn-in drop).
+ */
+export function jobFrames<T>(replicas: T[][]): T[] {
+  const out: T[] = [];
+  for (const r of replicas) out.push(...dropBurnIn(r));
+  return out;
+}
+
+/** Training frames for one source: _subsample(_job_frames(...), max), where max is 2000 (or 2000 / n sources). */
+export function sourceFrames<T>(replicas: T[][], max: number): T[] {
+  return subsample(jobFrames(replicas), max);
+}
+
 /** Nested [[x,y,z], …] per frame: the layout upside-bg expects for traj_coords. */
 export function toNested(f: Float32Array): number[][] {
   const out: number[][] = new Array(f.length / 3);

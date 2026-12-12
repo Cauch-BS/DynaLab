@@ -2,10 +2,28 @@
  * Main-thread side of in-browser Boltzmann seeding: compiles the oracle .up, runs workers/bgWorker.ts,
  * keeps a small history of local runs in localStorage, and builds the seeded JobSpec for launching.
  */
+import { ApiError, request } from "./api";
 import { compileUp } from "./serverTools";
 import { cleanFasta, parsePdb } from "./geometry";
-import type { BGRun, JobSpec, LocalRun } from "./types";
-import type { BGPhase, BGWorkerRequest, BGWorkerResult } from "../workers/bgWorker";
+import type { BGRun, JobResponse, JobSpec, LocalRun } from "./types";
+import type { BGPhase, BGSourceRun, BGWorkerRequest, BGWorkerResult } from "../workers/bgWorker";
+
+/**
+ * A training source: a finished browser run (one .up in memory) or a completed server job, whose replica
+ * .up files are downloaded (GET /v1/jobs/{id}/replicas/{i}/up). `spec` is null for jobs submitted elsewhere;
+ * the worker then reads the sequence from the .up itself.
+ */
+export type BGSource = { kind: "local"; run: LocalRun } | { kind: "job"; job: JobResponse; spec: JobSpec | null };
+
+export const sourceKey = (s: BGSource) => (s.kind === "local" ? `local:${s.run.id}` : `job:${s.job.id}`);
+export function sourceLabel(s: BGSource): string {
+  if (s.kind === "local") {
+    const n = s.run.replicas?.length ?? 1;
+    return `Browser run · ${s.run.spec.name} · ${s.run.id}${n > 1 ? ` · ${n} replicas` : ""}`;
+  }
+  const n = s.job.replica_keys.length;
+  return `Cloud job · ${s.job.name} · ${n} replica${n === 1 ? "" : "s"}`;
+}
 
 /** Tab guards for browser runs (the server applies per-tier caps instead). */
 export const BROWSER_LIMITS = { maxSamples: 4096, maxEpochs: 300, maxFrames: 2000, defaultEpochs: 40 } as const;
@@ -20,7 +38,7 @@ export interface LocalBGRun extends BGRun {
 }
 
 export interface PhaseUpdate {
-  phase: BGPhase | "compiling";
+  phase: BGPhase | "compiling" | "downloading";
   detail: string;
   done?: number;
   total?: number;
@@ -28,6 +46,7 @@ export interface PhaseUpdate {
 
 export const PHASE_LABEL: Record<PhaseUpdate["phase"], string> = {
   compiling: "Compiling the energy model",
+  downloading: "Downloading job trajectory",
   loading: "Loading WebAssembly",
   reading: "Reading training frames",
   training: "Training & sampling",
@@ -55,7 +74,8 @@ export function startBrowserBG(
   opts: {
     spec: JobSpec;
     tier: "tier2" | "tier3";
-    sources: LocalRun[];
+    sources: BGSource[];
+    userId: string | null;
     targetTemperature: number;
     nSamples: number;
     epochs: number;
@@ -65,19 +85,57 @@ export function startBrowserBG(
 ): { promise: Promise<BGWorkerResult>; cancel: () => void } {
   let worker: Worker | null = null;
   let cancelled = false;
+  const abort = new AbortController();
   let rejectFn: ((e: Error) => void) | null = null;
   const promise = new Promise<BGWorkerResult>((resolve, reject) => {
     rejectFn = reject;
     (async () => {
+      // Server jobs: download every replica (0..n-1), like BGRunner._job_frames reads them.
+      const jobs = opts.sources.filter((s): s is Extract<BGSource, { kind: "job" }> => s.kind === "job");
+      const total = jobs.reduce((n, s) => n + s.job.replica_keys.length, 0);
+      const downloaded: Record<string, Uint8Array[]> = {};
+      let done = 0;
+      for (const s of jobs) {
+        const list: Uint8Array[] = [];
+        for (let i = 0; i < s.job.replica_keys.length; i++) {
+          onPhase({ phase: "downloading", detail: s.job.name, done, total });
+          let res: Response;
+          try {
+            res = await request(`/v1/jobs/${encodeURIComponent(s.job.id)}/replicas/${i}/up`, {
+              userId: opts.userId ?? undefined,
+              signal: abort.signal,
+            });
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 409) throw new Error(`Job ${s.job.id} has no finished trajectory yet.`);
+            if (err instanceof ApiError && err.status === 404)
+              throw new Error(`Could not download replica ${i} of job ${s.job.id} (not found on this server).`);
+            throw err;
+          }
+          list.push(new Uint8Array(await res.arrayBuffer()));
+          done += 1;
+        }
+        if (!list.length) throw new Error(`Job ${s.job.id} has no replica trajectories.`);
+        downloaded[s.job.id] = list;
+      }
+      if (cancelled) return;
       onPhase({ phase: "compiling", detail: "" });
       const { upBytes: oracleUp } = await compileUp(oracleSpec(opts.spec));
       if (cancelled) return;
+      const sources: BGSourceRun[] = opts.sources.map((s) =>
+        s.kind === "local"
+          ? // Every replica, as for a server job (copies: the run keeps its own bytes for downloads).
+            {
+              label: s.run.id,
+              fasta: sequenceOf(s.run.spec),
+              upBytesList: (s.run.replicas?.map((r) => r.upBytes) ?? [s.run.upBytes as Uint8Array]).map((u) => u.slice()),
+            }
+          : { label: s.job.id, fasta: s.spec ? sequenceOf(s.spec) : "", upBytesList: downloaded[s.job.id] }
+      );
       const temps = opts.spec.temperatures;
       const payload: BGWorkerRequest = {
         tier: opts.tier,
         oracleUp,
-        // Copies: the runs keep their own .up bytes for downloads.
-        sources: opts.sources.map((r) => ({ label: r.id, fasta: sequenceOf(r.spec), upBytes: (r.upBytes as Uint8Array).slice() })),
+        sources,
         targetFasta: sequenceOf(opts.spec),
         targetTemperature: opts.targetTemperature,
         ladder: temps.length > 1 ? [...temps].sort((a, b) => a - b) : null,
@@ -101,13 +159,17 @@ export function startBrowserBG(
         worker?.terminate();
         reject(new Error(e.message || "Boltzmann worker crashed"));
       };
-      worker.postMessage({ type: "run", payload }, [payload.oracleUp.buffer, ...payload.sources.map((s) => s.upBytes.buffer)]);
+      worker.postMessage({ type: "run", payload }, [
+        payload.oracleUp.buffer,
+        ...payload.sources.flatMap((s) => s.upBytesList.map((u) => u.buffer)),
+      ]);
     })().catch(reject);
   });
   return {
     promise,
     cancel: () => {
       cancelled = true;
+      abort.abort();
       worker?.terminate();
       rejectFn?.(new Error("Cancelled"));
     },

@@ -8,6 +8,13 @@ import { errorText, request } from "../lib/api";
 import { cleanFasta, parsePdb } from "../lib/geometry";
 import { MODE_LABEL, REMD_LADDER, parseTemps } from "../lib/spec";
 import type { ByocTarget, Draft, JobSpec, SimMode } from "../lib/types";
+import {
+  SINGLE_REPLICA_MAX_THREADS,
+  setSingleReplicaThreadsEnabled,
+  singleReplicaThreadsEnabled,
+  upsideThreadCount,
+  wasmThreadCount,
+} from "../lib/threads";
 
 const MODES: [SimMode, string, string][] = [
   ["constant_t", "Constant-T", "One replica at a fixed temperature"],
@@ -25,6 +32,9 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
   const pdb = useMemo(() => (draft.pdbContent ? parsePdb(draft.pdbContent) : null), [draft.pdbContent]);
   const seq = pdb?.sequence || cleanFasta(draft.fasta);
   const temps = parseTemps(draft.temperaturesText);
+  const [extraCores, setExtraCores] = useState(singleReplicaThreadsEnabled);
+  // Reads the stored toggle, which onChange writes before re-rendering via setExtraCores.
+  const browserThreads = upsideThreadCount(temps.length || 1);
   const hasStructure = Boolean(draft.pdbContent.trim() || draft.fasta.trim());
   const frames = useMemo(() => (pdb && pdb.ca.length ? [pdb.ca] : []), [pdb]);
 
@@ -271,7 +281,27 @@ export const NewRunView: React.FC<{ app: AppApi; spec: JobSpec }> = ({ app, spec
             <div className="muted small">
               {draft.simMode === "remd" && temps.length > 1
                 ? "Swap attempt every 20 τ · MC pivot moves every 5 τ"
-                : "No replica exchange · in-browser runs simulate the first temperature only"}
+                : temps.length > 1
+                  ? "No replica exchange · the replicas run independently"
+                  : "No replica exchange"}
+            </div>
+            <label className="check" title={`Up to ${SINGLE_REPLICA_MAX_THREADS} threads; extra threads keep their cores busy for the whole run.`}>
+              <input
+                type="checkbox"
+                data-testid="single-replica-threads"
+                checked={extraCores}
+                disabled={wasmThreadCount() <= 1}
+                onChange={(e) => {
+                  setSingleReplicaThreadsEnabled(e.target.checked);
+                  setExtraCores(e.target.checked);
+                }}
+              />
+              <span>Use extra CPU cores for a single replica</span>
+            </label>
+            <div className="muted small" data-testid="browser-threads-note">
+              {wasmThreadCount() <= 1
+                ? "This page cannot use threads (not cross-origin isolated); browser runs use one core."
+                : `Browser run: ${(temps.length || 1) > 1 ? `${temps.length} replicas in parallel on ` : ""}${browserThreads} ${browserThreads === 1 ? "thread" : "threads"}`}
             </div>
           </div>
 

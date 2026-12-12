@@ -91,15 +91,18 @@ export const StatusPill: React.FC<{ tone: Tone; children: React.ReactNode; testI
   </span>
 );
 
-export const Row: React.FC<{ k: React.ReactNode; v: React.ReactNode; mono?: boolean; strong?: boolean }> = ({
+export const Row: React.FC<{ k: React.ReactNode; v: React.ReactNode; mono?: boolean; strong?: boolean; testId?: string }> = ({
   k,
   v,
   mono,
   strong,
+  testId,
 }) => (
   <div className="dl-row">
     <dt>{k}</dt>
-    <dd className={`${mono ? "m" : ""} ${strong ? "strong" : ""}`}>{v}</dd>
+    <dd className={`${mono ? "m" : ""} ${strong ? "strong" : ""}`} data-testid={testId}>
+      {v}
+    </dd>
   </div>
 );
 

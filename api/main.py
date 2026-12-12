@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import uuid
 from pathlib import Path
@@ -555,6 +556,13 @@ def create_app(
     ) -> JobResponse:
         if not verify_upload_token(job_id, x_upload_token, upload_signing_secret):
             raise HTTPException(status_code=403, detail="Invalid or expired BYOC upload token")
+        with db.session() as session:
+            pre = session.get(Job, job_id)
+            if pre is None:
+                raise HTTPException(status_code=404, detail="Job not found")
+            n_replicas = JobSpec.model_validate_json(pre.spec_json).n_replicas
+        if not 0 <= replica_index < n_replicas:
+            raise HTTPException(status_code=422, detail=f"replica_index must be in 0..{n_replicas - 1}")
 
         raw = await file.read()
         if not raw or len(raw) > 250 * 1024 * 1024:
@@ -577,15 +585,23 @@ def create_app(
             job = session.get(Job, job_id)
             if job is None:
                 raise HTTPException(status_code=404, detail="Job not found")
-            existing_keys = set(json.loads(job.replica_keys_json or "[]"))
-            existing_keys.add(remote_key)
-            job.replica_keys_json = json.dumps(sorted(existing_keys))
+            # One slot per replica, in replica order, holding only this job's own uploads: a job
+            # created from a cache hit starts out pointing at the cached job's files, which an
+            # upload replaces rather than extends. (Sorting key strings put replica_10 before
+            # replica_2.)
+            own = {}
+            for k in json.loads(job.replica_keys_json or "[]"):
+                m = re.fullmatch(rf"jobs/{re.escape(job_id)}/replica_(\d+)\.up", k)
+                if m:
+                    own[int(m.group(1))] = k
+            own[replica_index] = remote_key
+            job.replica_keys_json = json.dumps([own[i] for i in sorted(own)])
             job.elapsed_sim_time = max(job.elapsed_sim_time, float(traj.time[-1]))
             job.status = "completed"
 
-            # Promote verified BYOC trajectory into SimulationCache if eligible
+            # Promote verified BYOC trajectory into SimulationCache once every replica is in
             spec_obj = JobSpec.model_validate_json(job.spec_json)
-            if len(existing_keys) >= spec_obj.n_replicas and session.get(SimulationCache, job.job_hash) is None:
+            if sorted(own) == list(range(spec_obj.n_replicas)) and session.get(SimulationCache, job.job_hash) is None:
                 session.add(
                     SimulationCache(
                         job_hash=job.job_hash,

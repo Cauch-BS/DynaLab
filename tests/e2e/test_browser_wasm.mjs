@@ -24,6 +24,10 @@ import { chromium } from "playwright";
 
 const APP_URL = process.env.DYNALAB_WEB_URL || "http://127.0.0.1:4173";
 const PDB_PATH = process.env.UBQ_PDB_PATH || path.resolve("tutorial/01.ProofofLife/pdb/1ubq.pdb");
+// Chignolin (10 residues) for the short in-browser T-REMD step; found relative to the 1UBQ path (repo root).
+const CHIG_PDB_PATH =
+  process.env.CHIG_PDB_PATH ||
+  path.resolve(path.dirname(PDB_PATH), "../../../example/02.ReplicaExchangeSimulation/pdb/chig.pdb");
 
 const consoleErrors = [];
 const pageErrors = [];
@@ -142,7 +146,50 @@ try {
     throw new Error(`Unexpected Cloud Job receipt: ${receiptText}`);
   }
 
-  // 7b) In-browser Boltzmann seeding on the finished WASM run. In-app navigation (no reload): browser runs live in
+  // 6b) In-browser T-REMD of chignolin: every replica runs in parallel on the engine's pthreads.
+  await page.getByRole("link", { name: "New run" }).click();
+  await page.getByTestId("pdb-upload").setInputFiles(CHIG_PDB_PATH);
+  await page.getByTestId("mode-remd").click();
+  const remdTemps = ((await page.getByTestId("temps-input").inputValue()) || "").split(",").filter((t) => t.trim()).length;
+  if (remdTemps < 2) throw new Error(`Expected a T-REMD ladder, got ${remdTemps} temperature(s)`);
+  await page.getByTestId("duration-input").fill("100");
+  await page.getByTestId("frame-interval-input").fill("5");
+  await page.getByTestId("run-wasm-btn").click();
+  await page.waitForFunction(
+    () => /WASM complete|Error/.test(document.querySelector('[data-testid="status-msg"]')?.textContent || ""),
+    null,
+    { timeout: 120_000 }
+  );
+  const remdStatus = (await page.getByTestId("status-msg").textContent()) || "";
+  if (!remdStatus.includes("WASM complete")) throw new Error(`Browser T-REMD failed: ${remdStatus}`);
+  await page.getByTestId("run-log-btn").click();
+  await page.getByTestId("run-log-drawer").waitFor({ state: "visible", timeout: 5_000 });
+  const remdThreads = Number((await page.getByTestId("run-threads").textContent()) || "0");
+  const remdFramesText = (await page.getByTestId("run-frames").textContent()) || "";
+  const remdFrames = [...remdFramesText.matchAll(/R(\d+)\s+(\d+)/g)].map((x) => Number(x[2]));
+  if (remdFrames.length !== remdTemps || remdFrames.some((f) => f <= 1)) {
+    throw new Error(`Expected frames from all ${remdTemps} replicas, got: ${remdFramesText}`);
+  }
+  if (isIsolated && remdThreads <= 1) throw new Error(`Expected > 1 engine thread on an isolated page, got ${remdThreads}`);
+  const swapText = ((await page.getByTestId("swap-acceptance").textContent()) || "").trim();
+  if (!swapText.startsWith("Swap acceptance")) throw new Error(`Expected swap acceptance, got: ${swapText}`);
+  await page.keyboard.press("Escape");
+  await page.getByTestId("run-log-drawer").waitFor({ state: "detached", timeout: 5_000 });
+  // The highest-temperature replica's trajectory loads into the viewer when selected.
+  const lastRep = remdTemps - 1;
+  await page.getByTestId(`rep-pill-${lastRep}`).click();
+  await page.waitForFunction(
+    (n) => {
+      const t = document.querySelector('[data-testid="viewer-frame-count"]')?.textContent || "";
+      const m = /Frame\s+\d+\s*\/\s*(\d+)/.exec(t);
+      return m && Number(m[1]) === n && !/Loading R/.test(document.body.textContent || "");
+    },
+    remdFrames[lastRep],
+    { timeout: 30_000 }
+  );
+  const browserRemd = { replicas: remdTemps, threads: remdThreads, framesPerReplica: remdFrames, swaps: swapText };
+
+  // 7b) In-browser Boltzmann seeding on the finished T-REMD run (all replicas feed the trainer). In-app navigation (no reload): browser runs live in
   //     the tab's memory. Small settings keep it fast: 64 samples, 5 epochs.
   await page.getByRole("link", { name: "New run" }).click();
   await page.getByTestId("seeder-bg").check();
@@ -228,6 +275,7 @@ try {
       downloadedVtfBytes: vtfContent.length,
       cloudReceipt: receiptText.trim(),
       bgSeeding: bgState,
+      browserRemd,
       browserBG,
       apiPage,
       consoleErrors: 0,

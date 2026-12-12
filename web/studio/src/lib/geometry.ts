@@ -2,7 +2,7 @@
 
 export type Vec3 = [number, number, number];
 
-const AA3: Record<string, string> = {
+export const AA3: Record<string, string> = {
   ALA: "A", ARG: "R", ASN: "N", ASP: "D", CYS: "C", GLN: "Q", GLU: "E", GLY: "G", HIS: "H", ILE: "I",
   LEU: "L", LYS: "K", MET: "M", PHE: "F", PRO: "P", SER: "S", THR: "T", TRP: "W", TYR: "Y", VAL: "V",
   MSE: "M", HSD: "H", HSE: "H", HIE: "H", HID: "H",

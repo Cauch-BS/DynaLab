@@ -7,7 +7,8 @@ import { ApiError, CLOUD_WORKERS_ENABLED, errorText, getJson } from "../lib/api"
 import { replicaColors } from "../lib/colors";
 import { cleanFasta, parsePdb, type Vec3 } from "../lib/geometry";
 import { MODE_LABEL, MODE_LONG, fmt, modeOf, specForDisplay } from "../lib/spec";
-import type { ByocTarget, JobResponse, JobSpec, LedgerRow, LocalRun, RunEvent } from "../lib/types";
+import type { ByocTarget, JobResponse, JobSpec, LedgerRow, LocalRun, RunEvent, Trajectory } from "../lib/types";
+import type { ProgressSample } from "../workers/upsideWorker";
 
 const SPEEDS = [0.5, 1, 2, 4];
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
@@ -130,11 +131,22 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
   // ---- structure / frames ----
   const pdb = useMemo(() => (spec?.pdb_content ? parsePdb(spec.pdb_content) : null), [spec?.pdb_content]);
   const seq = pdb?.sequence || (spec?.fasta ? cleanFasta(spec.fasta) : "");
-  const trajFrames = local?.traj?.ca_frames as Vec3[][] | undefined;
+  // Replica shown in the viewer and plots. Browser runs simulate every replica; R0's trajectory is extracted
+  // at the end of the run and the others when first selected.
+  const [sel, setSel] = useState(0);
+  const localReps = local?.replicas;
+  const selIdx = localReps ? Math.min(sel, localReps.length - 1) : 0;
+  const selTraj = localReps ? localReps[selIdx]?.traj ?? null : local?.traj ?? null;
+  const selTrajState = localReps?.[selIdx]?.trajState ?? "idle";
+  const loadReplicaTraj = app.loadReplicaTraj;
+  useEffect(() => {
+    if (local && localReps && !localReps[selIdx]?.traj && local.status === "completed") loadReplicaTraj(local.id, selIdx);
+  }, [local?.id, local?.status, localReps, selIdx, loadReplicaTraj]);
+  const trajFrames = selTraj?.ca_frames as Vec3[][] | undefined;
   const inputFrames = useMemo(() => (pdb && pdb.ca.length ? [pdb.ca] : []), [pdb]);
   const frames = trajFrames && trajFrames.length ? trajFrames : inputFrames;
   const isTraj = Boolean(trajFrames && trajFrames.length);
-  const frameTimes = local?.traj?.time ?? [];
+  const frameTimes = selTraj?.time ?? [];
 
   const [frameIdx, setFrameIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -154,7 +166,7 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
   // ---- replicas & series ----
   const mode = spec ? modeOf(spec) : "constant_t";
   const temps = spec?.temperatures ?? [];
-  const simTemps = local ? temps.slice(0, 1) : temps;
+  const simTemps = local && localReps ? localReps.map((r) => r.temperature) : temps;
   const nRep = simTemps.length || job?.replica_keys.length || 1;
   const colors = replicaColors(nRep);
   const replicas: ReplicaInfo[] = Array.from({ length: nRep }, (_, i) => ({
@@ -162,25 +174,33 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
     temperature: simTemps[i] ?? null,
     color: colors[i],
   }));
-  const [sel, setSel] = useState(0);
   const selRep = replicas[Math.min(sel, replicas.length - 1)];
 
+  // Per-replica series: the extracted trajectory when loaded, else the streamed progress lines of that system.
   const samples = local?.samples ?? [];
-  const traj = local?.traj ?? null;
-  const potSeries: Series | null = traj
-    ? { xs: traj.time, ys: traj.potential }
-    : samples.length
-      ? { xs: samples.map((s) => s.elapsedTime), ys: samples.map((s) => s.potential) }
-      : null;
-  const rgSeries: Series | null = traj
-    ? { xs: traj.time, ys: traj.rg }
-    : samples.length
-      ? { xs: samples.map((s) => s.elapsedTime), ys: samples.map((s) => s.rgAngstrom) }
-      : null;
-  const hbSeries: Series | null =
-    samples.length > 1 ? { xs: samples.map((s) => s.elapsedTime), ys: samples.map((s) => s.hbonds) } : null;
-  const keSeries: Series | null = !hbSeries && traj ? { xs: traj.time, ys: traj.kinetic } : null;
-  const only0 = (s: Series | null) => Array.from({ length: nRep }, (_, i) => (i === 0 ? s : null));
+  const samplesOf = useMemo(() => {
+    const by: ProgressSample[][] = Array.from({ length: nRep }, () => []);
+    for (const s of samples) by[s.systemIndex ?? 0]?.push(s);
+    return by;
+  }, [samples, nRep]);
+  const trajOf = (i: number) => (localReps ? localReps[i]?.traj ?? null : i === 0 ? local?.traj ?? null : null);
+  const seriesOf = (i: number, fromTraj: keyof Pick<Trajectory, "potential" | "rg" | "kinetic"> | null, fromSample: keyof ProgressSample) => {
+    const t = trajOf(i);
+    if (t && fromTraj) return { xs: t.time, ys: t[fromTraj] } as Series;
+    const ss = samplesOf[i] ?? [];
+    return ss.length ? ({ xs: ss.map((s) => s.elapsedTime), ys: ss.map((s) => Number(s[fromSample])) } as Series) : null;
+  };
+  const reps = Array.from({ length: nRep }, (_, i) => i);
+  const potByRep = reps.map((i) => seriesOf(i, "potential", "potential"));
+  const rgByRep = reps.map((i) => seriesOf(i, "rg", "rgAngstrom"));
+  const hbByRep = reps.map((i) => ((samplesOf[i]?.length ?? 0) > 1 ? seriesOf(i, null, "hbonds") : null));
+  const hasHb = hbByRep.some(Boolean);
+  const keByRep = reps.map((i) => {
+    const t = trajOf(i);
+    return !hasHb && t ? ({ xs: t.time, ys: t.kinetic } as Series) : null;
+  });
+  const potSeries = potByRep[0];
+  const rgSeries = rgByRep[0];
 
   const plots: PlotDef[] = [
     {
@@ -188,7 +208,7 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
       title: "Potential energy",
       unit: "",
       digits: 1,
-      perReplica: only0(potSeries),
+      perReplica: potByRep,
       allReplicas: true,
       ariaLabel: "Potential energy per replica over simulation time",
       footer: `All replicas with data · Upside units${progressShadeNote(local, job)}`,
@@ -198,17 +218,17 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
       title: "Radius of gyration",
       unit: "Å",
       digits: 2,
-      perReplica: only0(rgSeries),
+      perReplica: rgByRep,
       allReplicas: false,
       ariaLabel: "Radius of gyration of the selected replica over simulation time",
     },
-    hbSeries || !keSeries
+    hasHb || !keByRep.some(Boolean)
       ? {
           key: "hb",
           title: "Backbone H-bonds",
           unit: "",
           digits: 1,
-          perReplica: only0(hbSeries),
+          perReplica: hbByRep,
           allReplicas: false,
           ariaLabel: "Backbone hydrogen-bond count of the selected replica",
         }
@@ -217,7 +237,7 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
           title: "Kinetic energy",
           unit: "",
           digits: 1,
-          perReplica: only0(keSeries),
+          perReplica: keByRep,
           allReplicas: false,
           ariaLabel: "Kinetic energy of the selected replica",
         },
@@ -254,7 +274,13 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
       stopped: ["muted", "Stopped"],
     };
     [tone, pillText] = map[local.status];
-    estimate = `${local.statusMsg}${local.perf ? ` · ${local.perf}` : ""}`;
+    estimate = [
+      local.statusMsg,
+      local.status !== "running" && local.threads ? `${local.threads} ${local.threads === 1 ? "thread" : "threads"}` : "",
+      local.perf,
+    ]
+      .filter(Boolean)
+      .join(" · ");
   } else if (job) {
     const waited = Date.now() - firstSeen.current;
     if (job.status === "queued") {
@@ -580,7 +606,17 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
         cursorX={cursorX}
         hint={
           local
-            ? "In-browser runs simulate R0 only"
+            ? selTrajState === "loading"
+              ? `Loading R${selIdx} frames…`
+              : selTrajState === "failed"
+                ? `Could not load R${selIdx} frames; see the Run log`
+                : local.status === "compiling" || local.status === "running"
+                  ? nRep > 1
+                    ? `All ${nRep} replicas are running in this browser`
+                    : "Running in this browser"
+                  : nRep > 1
+                    ? "Every replica ran in this browser · frames load when a replica is selected"
+                    : "Simulated in this browser"
             : "Per-frame series are streamed for in-browser runs; this server does not stream cloud trajectories yet"
         }
       />
@@ -720,11 +756,32 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
           <dl className="dl dl-sm">
             {local ? (
               <>
-                <Row k="Engine" v="upside.wasm · SIMD128" mono />
+                <Row k="Engine" v={`upside.wasm · SIMD128${(local.threads ?? 1) > 1 ? " · pthreads" : ""}`} mono />
                 <Row k="Isolation" v={app.isolated ? "COOP/COEP isolated" : "not isolated"} mono />
-                <Row k="Replicas" v={`R0 · T ${temps[0]?.toFixed(2) ?? "—"}`} mono />
-                <Row k="Throughput" v={local.perf ? `≈ ${local.perf}` : "—"} mono />
-                <Row k="Frames" v={local.traj ? `${local.traj.n_frames} · ${local.traj.n_residues} residues` : "—"} mono />
+                <Row
+                  k="Replicas"
+                  v={
+                    temps.length > 1
+                      ? `${temps.length} in parallel${spec?.replica_interval ? ` · swaps every ${spec.replica_interval} τ` : " · no exchange"}`
+                      : `R0 · T ${temps[0]?.toFixed(2) ?? "—"}`
+                  }
+                  mono
+                />
+                <Row k="Threads" v={local.threads ? String(local.threads) : "—"} mono testId="run-threads" />
+                <Row k="Throughput" v={local.perf ? `≈ ${local.perf}` : "—"} mono testId="run-throughput" />
+                <Row k="Wall time" v={local.wallSeconds != null ? `${fmt.n(local.wallSeconds, 1)} s` : "—"} mono />
+                <Row
+                  k="Frames"
+                  v={
+                    localReps
+                      ? localReps.length > 1
+                        ? localReps.map((r, i) => `R${i} ${r.frames}`).join(" · ")
+                        : `${localReps[0].frames}${local.traj ? ` · ${local.traj.n_residues} residues` : ""}`
+                      : "—"
+                  }
+                  mono
+                  testId="run-frames"
+                />
               </>
             ) : (
               job && (
@@ -769,8 +826,8 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
               </thead>
               <tbody>
                 {replicas.map((r, i) => {
-                  const pot = i === 0 && potSeries ? mean(potSeries.ys) : null;
-                  const rg = i === 0 && rgSeries ? mean(rgSeries.ys) : null;
+                  const pot = potByRep[i] ? mean(potByRep[i]!.ys) : null;
+                  const rg = rgByRep[i] ? mean(rgByRep[i]!.ys) : null;
                   return (
                     <tr key={r.name}>
                       <th scope="row">
@@ -788,7 +845,19 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
               </tbody>
             </table>
           </div>
-          <div className="muted small pad">Swap acceptance is not reported by this server.</div>
+          {local ? (
+            <div className="muted small pad" data-testid="swap-acceptance">
+              {local.swaps && local.swaps.length
+                ? `Swap acceptance · ${local.swaps
+                    .map((w) => `R${w.pair}↔R${w.pair + 1} ${w.attempted ? Math.round((100 * w.accepted) / w.attempted) : 0} % (${w.accepted} of ${w.attempted})`)
+                    .join(" · ")}`
+                : temps.length > 1 && spec?.replica_interval
+                  ? "Swap acceptance appears when the run finishes."
+                  : "No replica exchange in this run."}
+            </div>
+          ) : (
+            <div className="muted small pad">Swap acceptance is not reported by this server.</div>
+          )}
         </div>
 
         <div className="sec">
@@ -807,11 +876,11 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
           <div className="sec">
             <span className="lbl">Outputs</span>
             <div className="btn-row">
-              <button type="button" className="btn btn-quiet" data-testid="download-up-btn" disabled={!local.upBytes} onClick={() => app.downloadUp(local)}>
-                Download .up
+              <button type="button" className="btn btn-quiet" data-testid="download-up-btn" disabled={!local.upBytes} onClick={() => app.downloadUp(local, selIdx)}>
+                Download {nRep > 1 ? `R${selIdx} ` : ""}.up
               </button>
-              <button type="button" className="btn btn-quiet" data-testid="download-vtf-btn" disabled={!local.traj?.vtf} onClick={() => app.downloadVtf(local)}>
-                Download VMD .vtf
+              <button type="button" className="btn btn-quiet" data-testid="download-vtf-btn" disabled={!selTraj?.vtf} onClick={() => app.downloadVtf(local, selIdx)}>
+                Download {nRep > 1 ? `R${selIdx} ` : ""}VMD .vtf
               </button>
             </div>
             <div className="key-row">
@@ -835,7 +904,9 @@ export const RunView: React.FC<{ app: AppApi; id: string }> = ({ app, id }) => {
                 </button>
               )}
             </div>
-            <div className="muted small">Saving uploads the .up as a completed BYOC run, usable for server-side Boltzmann training.</div>
+            <div className="muted small">
+              Saving uploads {nRep > 1 ? `all ${nRep} replica .up files` : "the .up"} as a completed BYOC run, usable for server-side Boltzmann training.
+            </div>
           </div>
         )}
         {job && (

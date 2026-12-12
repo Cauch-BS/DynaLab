@@ -9,7 +9,10 @@ import {
   saveLocalBGRuns,
   seededSpec,
   sequenceOf,
+  sourceKey,
+  sourceLabel,
   startBrowserBG,
+  type BGSource,
   type LocalBGRun,
   type PhaseUpdate,
 } from "../lib/bgLocal";
@@ -130,10 +133,14 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
     getJson<BGRun[]>("/v1/bg/runs?limit=20", { userId })
       .then((rs) => setRecent(Array.isArray(rs) ? rs : []))
       .catch((err) => handleErr(err, "Listing seeding runs"));
+  }, [serverOk, userId, handleErr]);
+  // Completed server jobs are training sources for both hardware choices (browser downloads their replicas).
+  useEffect(() => {
+    if (!userId) return;
     getJson<JobResponse[]>("/v1/jobs?limit=20", { userId })
       .then((js) => setServerJobs(Array.isArray(js) ? js : []))
       .catch(() => setServerJobs(null));
-  }, [serverOk, userId, handleErr]);
+  }, [userId]);
 
   // ---- training sources ----
   const targetSeq = useMemo(() => sequenceOf(spec), [spec]);
@@ -149,9 +156,25 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
         .sort((a, b) => b.createdAt - a.createdAt),
     [app.localRuns]
   );
-  const sameProteinRuns = useMemo(
-    () => browserRuns.filter((r) => targetSeq && sequenceOf(r.spec) === targetSeq),
-    [browserRuns, targetSeq]
+  // Browser-seeding sources: finished browser runs plus completed server jobs that have trajectories.
+  const allSources = useMemo<BGSource[]>(
+    () => [
+      ...browserRuns.map((run): BGSource => ({ kind: "local", run })),
+      ...completedJobs
+        .filter((job) => job.replica_keys.length > 0)
+        .map((job): BGSource => ({ kind: "job", job, spec: app.jobSpecs[job.id] ?? null })),
+    ],
+    [browserRuns, completedJobs, app.jobSpecs]
+  );
+  // "Train on this run" needs the same protein. A job's spec is known only if it was submitted from this browser;
+  // other jobs are offered too and the worker checks their sequence after download.
+  const sameProteinSources = useMemo(
+    () =>
+      allSources.filter((s) => {
+        const sp = s.kind === "local" ? s.run.spec : s.spec;
+        return sp ? Boolean(targetSeq && sequenceOf(sp) === targetSeq) : true;
+      }),
+    [allSources, targetSeq]
   );
 
   useEffect(() => {
@@ -159,11 +182,12 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
     if (completedJobs.length) setTrainJobs((prev) => (prev.length ? prev : completedJobs.slice(0, 1).map((j) => j.id)));
   }, [completedJobs, sourceJob]);
   useEffect(() => {
-    if (!sameProteinRuns.some((r) => r.id === sourceLocal)) setSourceLocal(sameProteinRuns[0]?.id ?? "");
-  }, [sameProteinRuns, sourceLocal]);
+    if (!sameProteinSources.some((s) => sourceKey(s) === sourceLocal))
+      setSourceLocal(sameProteinSources[0] ? sourceKey(sameProteinSources[0]) : "");
+  }, [sameProteinSources, sourceLocal]);
   useEffect(() => {
-    if (browserRuns.length) setTrainLocal((prev) => (prev.length ? prev : browserRuns.slice(0, 1).map((r) => r.id)));
-  }, [browserRuns]);
+    if (allSources.length) setTrainLocal((prev) => (prev.length ? prev : [sourceKey(allSources[0])]));
+  }, [allSources]);
 
   useEffect(() => {
     setTargetT((t) => (spec.temperatures.includes(t) ? t : Math.min(...spec.temperatures)));
@@ -221,10 +245,10 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
   const startBrowser = () => {
     const sources =
       tier === "tier2"
-        ? sameProteinRuns.filter((r) => r.id === sourceLocal)
-        : browserRuns.filter((r) => trainLocal.includes(r.id)).slice(0, 8);
-    if (tier === "tier2" && !sources.length) return setError("Pick a finished browser run of this protein to train on.");
-    if (tier === "tier3" && !sources.length) return setError("Pick at least one finished browser run (up to 8) to transfer from.");
+        ? sameProteinSources.filter((s) => sourceKey(s) === sourceLocal)
+        : allSources.filter((s) => trainLocal.includes(sourceKey(s))).slice(0, 8);
+    if (tier === "tier2" && !sources.length) return setError("Pick a finished run of this protein to train on.");
+    if (tier === "tier3" && !sources.length) return setError("Pick at least one finished run (up to 8) to transfer from.");
     const ep = epochs.trim() ? Number(epochs) : BROWSER_LIMITS.defaultEpochs;
     if (!Number.isInteger(ep) || ep < 1 || ep > BROWSER_LIMITS.maxEpochs)
       return setError(`Epochs must be a whole number from 1 to ${BROWSER_LIMITS.maxEpochs} for browser runs.`);
@@ -247,11 +271,11 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
       seeded_job_id: null,
       spec: { ...spec, seeder: "upside_bg" },
       seed_coords: null,
-      source_label: sources.map((r) => `${r.spec.name} (${r.id})`).join(", "),
+      source_label: sources.map(sourceLabel).join("; "),
     };
     setActive(base);
     const handle = startBrowserBG(
-      { spec: base.spec, tier, sources, targetTemperature: targetT, nSamples, epochs: ep, seed: spec.seed },
+      { spec: base.spec, tier, sources, userId, targetTemperature: targetT, nSamples, epochs: ep, seed: spec.seed },
       (p) => setJob((j) => (j ? { ...j, phase: p } : j))
     );
     setJob({ phase: { phase: "compiling", detail: "" }, startedAt: performance.now(), cancel: handle.cancel });
@@ -336,7 +360,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
       if (isLocal(active)) {
         const seeded = seededSpec(active, launchOverrides);
         if (launchMode === "wasm_client") {
-          // Browser runs simulate one replica; it starts from the R0 (lowest-temperature) seed.
+          // Every replica runs in the browser, each from its own seed.
           app.runWasm(seeded);
           return;
         }
@@ -402,12 +426,13 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
 
         {tier === "tier2" && onBrowser && (
           <label className="field">
-            <span>Finished browser run of this protein</span>
+            <span>Finished run of this protein</span>
             <select value={sourceLocal} onChange={(e) => setSourceLocal(e.target.value)} data-testid="bg-source-local">
-              {sameProteinRuns.length === 0 && <option value="">No finished browser runs of this protein yet</option>}
-              {sameProteinRuns.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.spec.name} · {r.id} · {r.traj?.n_frames ?? "?"} frames
+              {sameProteinSources.length === 0 && <option value="">No finished runs of this protein yet</option>}
+              {sameProteinSources.map((s) => (
+                <option key={sourceKey(s)} value={sourceKey(s)}>
+                  {sourceLabel(s)}
+                  {s.kind === "local" ? ` · ${s.run.traj?.n_frames ?? "?"} frames` : s.spec ? "" : " · sequence checked after download"}
                 </option>
               ))}
             </select>
@@ -431,21 +456,26 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
             <legend className="ink2">
               Runs to learn from · {(onBrowser ? trainLocal : trainJobs).length} of 8
             </legend>
-            {(onBrowser ? browserRuns.length : completedJobs.length) === 0 && <span className="muted small">No finished runs yet.</span>}
+            {(onBrowser ? allSources.length : completedJobs.length) === 0 && <span className="muted small">No finished runs yet.</span>}
             {onBrowser
-              ? browserRuns.slice(0, 20).map((r) => (
-                  <label key={r.id} className="check">
-                    <input
-                      type="checkbox"
-                      checked={trainLocal.includes(r.id)}
-                      disabled={!trainLocal.includes(r.id) && trainLocal.length >= 8}
-                      onChange={(e) => setTrainLocal((prev) => (e.target.checked ? [...prev, r.id] : prev.filter((x) => x !== r.id)))}
-                    />
-                    <span>
-                      {r.spec.name} <span className="m muted small">{r.id} · {sequenceOf(r.spec).length} res</span>
-                    </span>
-                  </label>
-                ))
+              ? allSources.slice(0, 20).map((s) => {
+                  const k = sourceKey(s);
+                  const sp = s.kind === "local" ? s.run.spec : s.spec;
+                  return (
+                    <label key={k} className="check">
+                      <input
+                        type="checkbox"
+                        checked={trainLocal.includes(k)}
+                        disabled={!trainLocal.includes(k) && trainLocal.length >= 8}
+                        onChange={(e) => setTrainLocal((prev) => (e.target.checked ? [...prev, k] : prev.filter((x) => x !== k)))}
+                      />
+                      <span>
+                        {sourceLabel(s)}
+                        {sp && <span className="m muted small"> · {sequenceOf(sp).length} res</span>}
+                      </span>
+                    </label>
+                  );
+                })
               : completedJobs.slice(0, 20).map((j) => (
                   <label key={j.id} className="check">
                     <input
@@ -461,9 +491,9 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
                 ))}
           </fieldset>
         )}
-        {onBrowser && (tier === "tier2" ? sameProteinRuns.length === 0 : browserRuns.length === 0) && (
+        {onBrowser && (tier === "tier2" ? sameProteinSources.length === 0 : allSources.length === 0) && (
           <p className="muted small flush">
-            Finish a run in this tab first (“Run in browser · free”). Browser runs stay in this tab’s memory; reloading the page clears them.
+            Finish a run first: “Run in browser · free” in this tab (kept in memory until you reload), or a completed cloud job.
           </p>
         )}
         {!onBrowser && completedJobs.length === 0 && (
@@ -519,7 +549,9 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
             <span className="spinner" aria-hidden="true" />
             <span data-testid="bg-phase">
               {PHASE_LABEL[job.phase.phase]}
-              {job.phase.phase === "scoring" && job.phase.total ? ` ${job.phase.done ?? 0} / ${job.phase.total}` : ""}
+              {(job.phase.phase === "scoring" || job.phase.phase === "downloading") && job.phase.total
+                ? ` ${Math.min((job.phase.done ?? 0) + (job.phase.phase === "downloading" ? 1 : 0), job.phase.total)} / ${job.phase.total}`
+                : ""}
               {job.phase.detail ? <span className="muted"> · {job.phase.detail}</span> : null}
             </span>
             <span className="m muted" data-testid="bg-elapsed">
@@ -550,7 +582,9 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
               {active.status === "queued"
                 ? "Queued"
                 : active.status === "running"
-                  ? "Training & sampling"
+                  ? isLocal(active)
+                    ? "Running"
+                    : "Training & sampling"
                   : active.status === "completed"
                     ? "Seeds ready"
                     : active.status === "cancelled"
@@ -645,7 +679,7 @@ export const BGPanel: React.FC<{ app: AppApi; spec: JobSpec; hasStructure: boole
                 <select value={launchMode} onChange={(e) => setLaunchMode(e.target.value as ExecutionMode)} data-testid="bg-launch-mode">
                   <option value="cloud_batch">Cloud Batch</option>
                   {!isLocal(active) && <option value="byoc">Bring your own compute</option>}
-                  <option value="wasm_client">{isLocal(active) ? "This browser (starts from the R0 seed)" : "Browser client"}</option>
+                  <option value="wasm_client">{isLocal(active) ? "This browser (every replica, from its seed)" : "Browser client"}</option>
                 </select>
               </label>
               {active.seeded_job_id ? (
