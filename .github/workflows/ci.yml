@@ -32,6 +32,9 @@ jobs:
         uses: astral-sh/setup-uv@v5
 
       - name: Run M0 Golden Physics, Pulling, Perf, and upside_torch tests (Tests #2, #3, #5, #7, #10)
+        env:
+          # Shared runners measured ~373 us/step (desktop: <250). Still catches -Og/non-SIMD builds.
+          DYNALAB_UBQ_PERF_MAX_US: "600"
         run: |
           uv run --no-project \
             --extra-index-url https://download.pytorch.org/whl/cpu \
