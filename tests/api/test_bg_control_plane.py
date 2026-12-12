@@ -48,7 +48,7 @@ class InlineExecutor:
         return f
 
 
-def _env(tmp_path: Path, bin_path: Path = BG_BIN):
+def _env(tmp_path: Path, bin_path: Path = BG_BIN, server_compute: bool = True):
     store = LocalFileStore(tmp_path / "store")
     dispatcher = InMemoryMockDispatcher()
     db_url = f"sqlite:///{tmp_path / 'c.db'}"
@@ -59,6 +59,7 @@ def _env(tmp_path: Path, bin_path: Path = BG_BIN):
         dispatcher=dispatcher,
         internal_worker_token=WORKER_TOKEN,
         enable_rate_limits=False,
+        server_compute=server_compute,
     )
     # Swap in a runner with an inline executor (and possibly a missing binary).
     app.state.ctx.bg = BGRunner(
@@ -216,3 +217,20 @@ def test_pdb_spec_with_initial_structures_runs(tmp_path: Path, upside_bin: Path)
     spec = JobSpec(name="ubq-seeded", pdb_content=pdb, initial_structures=[seed], duration=5.0, frame_interval=1.0)
     wr = run_chunked_job(spec=spec, job_id="pdbseed", store=LocalFileStore(tmp_path / "s"), work_dir=tmp_path / "w", upside_bin=upside_bin)
     assert wr.status == "completed"
+
+
+def test_server_compute_off_refuses_training_only(tmp_path: Path) -> None:
+    """DYNALAB_SERVER_COMPUTE=0 (public test site): BG training is refused, light tools stay up."""
+    _app, client, _store, _dispatcher = _env(tmp_path, server_compute=False)
+    caps = client.get("/v1/bg/capabilities").json()
+    assert caps["server_compute"] is False and caps["backends"] == [] and caps["available"] is False
+    uid = client.post("/v1/users", json={"email": "nc@example.com"}).json()["id"]
+    res = client.post(
+        "/v1/bg/runs",
+        json={"mode": "tier2", "source_job_ids": ["job_x"], "n_samples": 64},
+        headers={"X-User-Id": uid},
+    )
+    assert res.status_code == 403 and "browser" in res.json()["detail"]
+    # Light routes are not behind the switch.
+    assert client.post("/v1/tools/compile-up", json={}).status_code != 403
+    assert client.get("/v1/bg/runs", headers={"X-User-Id": uid}).status_code == 200

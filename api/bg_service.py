@@ -128,6 +128,8 @@ class BGCapabilities(BaseModel):
     max_samples: int
     # What backend="auto" resolves to on this server ("wgpu" means GPU first, falling back to "flex" = CPU).
     auto_backend: str = "flex"
+    # False when the deployment refuses server-side compute (DYNALAB_SERVER_COMPUTE=0): train in the browser.
+    server_compute: bool = True
 
 
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -65,6 +65,7 @@ def create_app(
     rate_limiter: Optional[RateLimiter] = None,
     enable_rate_limits: Optional[bool] = None,
     public_mode: Optional[bool] = None,
+    server_compute: Optional[bool] = None,
 ) -> FastAPI:
     """Create a configured FastAPI Control Plane application."""
     db_url = database_url or os.environ.get("DATABASE_URL", "sqlite:///./dynalab_control.db")
@@ -92,6 +93,19 @@ def create_app(
     worker_token = os.environ.get("INTERNAL_WORKER_TOKEN", internal_worker_token)
     byoc_image_uri = os.environ.get("DYNALAB_BYOC_IMAGE", "localhost/dynalab-engine:m5")
     upload_signing_secret = os.environ.get("BYOC_UPLOAD_SECRET", f"byoc-{worker_token}")
+
+    # DYNALAB_SERVER_COMPUTE=0: refuse heavy work on this host (Boltzmann-generator training, which
+    # the Studio runs in the user's browser instead). Light tools (config compile, trajectory parse,
+    # result upload; about 1 s each) stay available.
+    if server_compute is None:
+        server_compute = os.environ.get("DYNALAB_SERVER_COMPUTE", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+    def _require_server_compute() -> None:
+        if not server_compute:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Boltzmann-generator training is disabled on this server; run it in the browser (Studio) or with upside-bg on your own machine.",
+            )
 
     app = FastAPI(title="DynaLab Control Plane API", version="0.1.0")
     app.add_middleware(
@@ -325,9 +339,17 @@ def create_app(
     # --- upside-bg Boltzmann-generator seeding (M6 -> control plane)
     @app.get("/v1/bg/capabilities", response_model=BGCapabilities)
     def bg_capabilities() -> BGCapabilities:
-        return ctx.bg.capabilities()
+        caps = ctx.bg.capabilities()
+        if not server_compute:
+            caps = caps.model_copy(update={"available": False, "backends": [], "server_compute": False})
+        return caps
 
-    @app.post("/v1/bg/runs", response_model=BGRunResponse, status_code=status.HTTP_202_ACCEPTED)
+    @app.post(
+        "/v1/bg/runs",
+        response_model=BGRunResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(_require_server_compute)],
+    )
     def create_bg_run(
         req: BGRunRequest,
         x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),

@@ -15,7 +15,15 @@ in
     wantedBy = [ "multi-user.target" ];
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
-    environment.PYTHONUNBUFFERED = "1";
+    environment = {
+      PYTHONUNBUFFERED = "1";
+      # Nothing heavy on this box: Boltzmann training is refused (the Studio trains in the
+      # browser), and the light tools (config compile, trajectory parse) run on one thread.
+      DYNALAB_SERVER_COMPUTE = "0";
+      OMP_NUM_THREADS = "1";
+      OPENBLAS_NUM_THREADS = "1";
+      MKL_NUM_THREADS = "1";
+    };
     serviceConfig = {
       User = user;
       Group = "users";
@@ -26,6 +34,7 @@ in
       RestartSec = 3;
       # Bound the blast radius of a public test box.
       MemoryMax = "6G";
+      CPUQuota = "200%"; # hard ceiling: at most two cores for everything the site runs
       TasksMax = 256;
       NoNewPrivileges = true;
       PrivateTmp = true;
