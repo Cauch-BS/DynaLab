@@ -40,6 +40,10 @@ Send it as `Authorization: Bearer dlk_…`. List keys with `GET /v1/users/{id}/a
 
 ### Boltzmann-generator seeding
 
+On the public test site, finish a simulation in Studio, select **Your browser (WebAssembly, CPU)**, then choose **Train on this run** to generate seeds from a trajectory of the same protein. Training and scoring run in the browser. API clients can check `GET /public/v1/bg/capabilities` with their API key. When `server_compute` is false, `POST /public/v1/bg/runs` returns HTTP 403.
+
+On a deployment with server training enabled and a backend available, submit a run with `bg:write` scope as follows.
+
 ```json
 POST /public/v1/bg/runs
 {

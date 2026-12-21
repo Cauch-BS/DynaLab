@@ -12,7 +12,8 @@ browser ──https──▶ Cloudflare (test.cbases.com) ──tunnel──▶ 
 
 - `DYNALAB_PUBLIC_MODE=1`: signup is always `free` tier with `DYNALAB_SIGNUP_CREDITS`; client-supplied tier and credits are ignored; duplicate emails get 409.
 - `DYNALAB_TRUST_PROXY_HEADERS=1`: rate limits key on `CF-Connecting-IP` (otherwise every visitor would look like 127.0.0.1).
-- `GCP_BATCH_DRY_RUN=true`: "Escalate to cloud" jobs are accepted and credit-reserved but sit in `queued`, since no Batch workers exist. In-browser WASM runs and upside-bg seeding run for real (seeding on this machine's CPU, `flex`).
+- `GCP_BATCH_DRY_RUN=true`: "Escalate to cloud" jobs are accepted and credit-reserved but sit in `queued`, since no Batch workers exist.
+- `DYNALAB_SERVER_COMPUTE=0`: Studio runs both molecular dynamics and Boltzmann-generator seeding on the visitor’s CPU using WebAssembly. For seeding, select **Your browser (WebAssembly, CPU)** and train on a finished trajectory. The host still handles setup tasks such as compiling simulation inputs. To check the active setting, read `GET /upsidemd/api/v1/bg/capabilities`. When `server_compute` is false, a server training request returns HTTP 403. See the [API guide](../../docs/API.md#boltzmann-generator-seeding).
 - Stripe is disabled (no webhook secret).
 - `/robots.txt` disallows indexing.
 
